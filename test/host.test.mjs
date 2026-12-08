@@ -1,0 +1,171 @@
+import assert from "node:assert/strict"
+import { spawn } from "node:child_process"
+import { mkdir, mkdtemp, readFile, realpath, rm } from "node:fs/promises"
+import { createServer } from "node:http"
+import { dirname, join } from "node:path"
+import { createInterface } from "node:readline"
+import { fileURLToPath } from "node:url"
+import { test } from "node:test"
+
+test("真实 Magpie 宿主保存账号、识别双协议模型、签到并在重启后恢复", {
+  skip: !process.env.MAGPIE_HOST || !process.env.MAGPIE_BUN,
+}, async t => {
+  const root = fileURLToPath(new URL("../.local/", import.meta.url))
+  await mkdir(root, { recursive: true })
+  const directory = await mkdtemp(join(root, "host-test-"))
+  const authPath = join(directory, "accounts.json")
+  const unexpected = []
+  const state = { claimed: false, claims: 0, modelCalls: [] }
+  const server = createServer(async (request, response) => {
+    const url = new URL(request.url, "http://localhost")
+    const token = request.headers.authorization?.slice(7)
+    const json = value => {
+      response.setHeader("content-type", "application/json")
+      response.end(JSON.stringify(value))
+    }
+    const panel = data => json({ code: 0, data })
+    if (url.pathname.startsWith("/api/v1/") && token !== "web-host-test") {
+      response.statusCode = 401
+      return json({ code: "UNAUTHORIZED", message: "Invalid test session" })
+    }
+    if (url.pathname === "/api/v1/auth/me") return panel({ id: 1, email: "account@gogoqingxiang.test" })
+    if (url.pathname === "/api/v1/groups/available") return panel([
+      { id: 1, name: "OpenAI", platform: "openai", status: "active" },
+      { id: 2, name: "Anthropic", platform: "anthropic", status: "active" },
+    ])
+    if (url.pathname === "/api/v1/keys") return panel({ page: 1, page_size: 100, total: 2, pages: 1, items: [
+      { id: 1, group_id: 1, key: "sk-codex-host-test", status: "active" },
+      { id: 2, group_id: 2, key: "sk-claude-host-test", status: "active" },
+    ] })
+    if (url.pathname === "/v1/models" && token === "sk-codex-host-test") return json({ models: [
+      { slug: "gpt-test", display_name: "GPT Test", supported_reasoning_levels: [{ effort: "high" }] },
+    ] })
+    if (url.pathname === "/v1/models" && token === "sk-claude-host-test") return json({ data: [
+      { id: "claude-test", display_name: "Claude Test" },
+    ] })
+    if (url.pathname === "/v1/responses" || url.pathname === "/v1/messages") {
+      const chunks = []
+      for await (const chunk of request) chunks.push(chunk)
+      state.modelCalls.push({ path: url.pathname, headers: request.headers, body: JSON.parse(Buffer.concat(chunks).toString()) })
+      return json({ id: url.pathname === "/v1/responses" ? "codex-response" : "claude-response" })
+    }
+    if (url.pathname === "/api/v1/check-in/status") return panel({
+      enabled: true, checked_in_today: state.claimed, current_streak: state.claimed ? 1 : 0,
+    })
+    if (url.pathname === "/api/v1/check-in" && request.method === "POST") {
+      state.claims++
+      state.claimed = true
+      return panel({ already_checked_in: false, reward_amount: 5 })
+    }
+    unexpected.push(`${request.method} ${url.pathname}`)
+    response.statusCode = 404
+    return json({ code: "NOT_FOUND", message: "Unexpected test request" })
+  })
+  await new Promise(done => server.listen(0, "127.0.0.1", done))
+  const origin = `http://127.0.0.1:${server.address().port}`
+  const pending = new Map()
+  const logs = []
+  let host
+  let serial = 0
+  const rpc = (method, params = {}) => new Promise((resolve, reject) => {
+    const id = ++serial
+    const timer = setTimeout(() => {
+      pending.delete(id)
+      reject(new Error(`Magpie ${method} 超时\n${logs.join("")}`))
+    }, 20000)
+    pending.set(id, { resolve, reject, timer, chunks: [] })
+    host.stdin.write(JSON.stringify({ id, method, params }) + "\n")
+  })
+  const stop = async () => {
+    if (!host || host.exitCode !== null) return
+    const done = new Promise(resolve => host.once("exit", resolve))
+    host.stdin.end()
+    await done
+  }
+  const start = async () => {
+    host = spawn(process.env.MAGPIE_BUN, ["run", process.env.MAGPIE_HOST], {
+      cwd: directory, windowsHide: true, stdio: ["pipe", "pipe", "pipe"],
+    })
+    host.stderr.on("data", chunk => logs.push(chunk.toString()))
+    createInterface({ input: host.stdout }).on("line", line => {
+      const message = JSON.parse(line)
+      const call = pending.get(message.id)
+      if (!call) return
+      if (message.event === "head") { call.head = message; return }
+      if (message.event === "chunk") { call.chunks.push(Buffer.from(message.data, "base64")); return }
+      clearTimeout(call.timer)
+      pending.delete(message.id)
+      if (message.error) return call.reject(new Error(message.error.message))
+      call.resolve(call.head ? { status: call.head.status, body: Buffer.concat(call.chunks).toString() } : message.result)
+    })
+    const plugin = fileURLToPath(new URL("../", import.meta.url))
+    const result = await rpc("init", { directory, authPath, plugins: [{ spec: plugin, target: plugin,
+      options: { baseUrl: origin + "/v1", panelBaseUrl: origin } }] })
+    assert.equal(result.plugins.length, 1)
+    assert.equal(result.plugins[0].error, undefined, logs.join(""))
+  }
+  t.after(async () => {
+    await stop()
+    server.closeAllConnections()
+    await new Promise(done => server.close(done))
+    assert.equal(dirname(await realpath(directory)), await realpath(root))
+    await rm(directory, { recursive: true, force: true })
+  })
+
+  await start()
+  const initial = (await rpc("providers")).find(provider => provider.id === "gogoqingxiang")
+  assert.equal(initial.methods.length, 3)
+  assert.equal(initial.checkin, true)
+  assert.equal(initial.usage, false)
+  const login = await rpc("apiKey", { provider: "gogoqingxiang", method: 2, inputs: {
+    accessToken: JSON.stringify({ access_token: "web-host-test", expires_at: Date.now() + 3600000 }),
+  } })
+  assert.equal(login.ok, true, login.error)
+  const signedIn = (await rpc("providers")).find(provider => provider.id === "gogoqingxiang")
+  assert.equal(signedIn.signedIn, true)
+  assert.equal(signedIn.models.find(model => model.id === "gpt-test").npm, "@ai-sdk/openai")
+  assert.equal(signedIn.models.find(model => model.id === "claude-test").npm, "@ai-sdk/anthropic")
+  for (const [id, path, payload, responseId] of [
+    ["gpt-test", "/responses", { model: "gpt-test", input: "hello", store: false }, "codex-response"],
+    ["claude-test", "/messages", { model: "claude-test", system: "Keep the user's instructions", messages: [{ role: "user", content: "hello" }], max_tokens: 16 }, "claude-response"],
+  ]) {
+    const model = signedIn.models.find(model => model.id === id)
+    const reply = await rpc("fetch", {
+      provider: "gogoqingxiang", account: login.account, model: id, npm: model.npm,
+      url: model.url + path, method: "POST", headers: { "content-type": "application/json" },
+      body: Buffer.from(JSON.stringify(payload)).toString("base64"),
+    })
+    assert.equal(reply.status, 200)
+    assert.equal(JSON.parse(reply.body).id, responseId)
+  }
+  assert.deepEqual(state.modelCalls.map(call => call.path), ["/v1/responses", "/v1/messages"])
+  const [codexCall, claudeCall] = state.modelCalls
+  assert.equal(codexCall.headers.authorization, "Bearer sk-codex-host-test")
+  assert.equal(codexCall.headers.originator, "codex_cli_rs")
+  assert.match(codexCall.headers["user-agent"], /^codex_cli_rs\//)
+  assert.equal(claudeCall.headers.authorization, "Bearer sk-claude-host-test")
+  assert.equal(claudeCall.headers["x-api-key"], undefined)
+  assert.equal(claudeCall.headers["x-app"], "cli")
+  assert.match(claudeCall.headers["user-agent"], /^claude-cli\//)
+  assert.match(claudeCall.headers["anthropic-beta"], /claude-code-20250219/)
+  assert.equal(claudeCall.body.system[0].text, "You are Claude Code, Anthropic's official CLI for Claude.")
+  assert.equal(claudeCall.body.system[1].text, "Keep the user's instructions")
+  assert.ok(JSON.parse(claudeCall.body.metadata.user_id).session_id)
+  const claim = await rpc("checkin", { provider: "gogoqingxiang", account: login.account })
+  assert.equal(claim.outcome, "claimed")
+  assert.equal(claim.credit, 5)
+  await stop()
+
+  const saved = JSON.parse(await readFile(authPath, "utf8"))
+  assert.equal(saved[login.account].type, "oauth")
+  assert.equal(saved[login.account].accountId, "account@gogoqingxiang.test")
+  assert.equal(saved[login.account].panelToken, "web-host-test")
+  assert.equal(saved[login.account].metadata.modelRoutes["claude-test"].key, "sk-claude-host-test")
+  await start()
+  const restored = (await rpc("providers")).find(provider => provider.id === "gogoqingxiang")
+  assert.equal(restored.signedIn, true)
+  assert.deepEqual(restored.models.map(model => model.id).sort(), ["claude-test", "gpt-test"])
+  assert.equal((await rpc("checkin", { provider: "gogoqingxiang", account: login.account })).outcome, "done")
+  assert.equal(state.claims, 1)
+  assert.deepEqual(unexpected, [])
+})

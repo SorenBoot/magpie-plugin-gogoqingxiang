@@ -1,0 +1,27 @@
+{
+  "name": "magpie-plugin-gogoqingxiang",
+  "version": "0.1.0",
+  "description": "轻享AI Magpie 插件，支持 Codex / Claude Code 客户端与每日签到",
+  "type": "module",
+  "main": "./index.mjs",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/SorenBoot/magpie-plugin-gogoqingxiang.git"
+  },
+  "homepage": "https://github.com/SorenBoot/magpie-plugin-gogoqingxiang#readme",
+  "bugs": { "url": "https://github.com/SorenBoot/magpie-plugin-gogoqingxiang/issues" },
+  "engines": { "node": ">=22" },
+  "scripts": { "test": "node --test" },
+  "files": ["index.mjs", "api.mjs", "browser.mjs", "README.md", "LICENSE"],
+  "license": "MIT",
+  "keywords": ["magpie", "magpie-plugin", "gogoqingxiang", "daily-checkin", "openai-responses", "opencode-plugin", "codex", "claude-code", "anthropic"],
+  "magpie": {
+    "name": "轻享AI",
+    "summary": {
+      "zh": "轻享AI Codex 与 Claude Code 模型接入、每日签到。",
+      "en": "GogoQingxiang Codex and Claude Code models with daily check-in."
+    },
+    "maxConcurrency": 4,
+    "options": {}
+  }
+}
