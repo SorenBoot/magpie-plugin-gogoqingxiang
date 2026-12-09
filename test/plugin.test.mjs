@@ -6,7 +6,7 @@ import { GogoQingxiangPlugin } from "../index.mjs"
 async function fixture(t) {
   const calls = []
   const state = {
-    token: "web-valid", claimed: false, enabled: true, claims: 0, refreshes: 0, failClaim: false,
+    token: "web-valid", claimed: false, enabled: true, claims: 0, refreshes: 0, failClaim: false, balance: 40.25,
     keys: [
       { id: 1, key: "sk-openai", group_id: 1, status: "active" },
       { id: 2, key: "sk-anthropic", group_id: 2, status: "active" },
@@ -51,6 +51,10 @@ async function fixture(t) {
       state.claimed = true
       return panel({ already_checked_in: already, reward_amount: 5 })
     }
+    if (url.pathname === "/v1/usage") return json({
+      balance: state.balance, unit: "USD", planName: "钱包余额",
+      usage: { today: { actual_cost: 0.125, requests: 3, total_tokens: 256 } },
+    })
     if (url.pathname === "/v1/models") {
       const token = request.headers.authorization?.slice(7)
       if (token === "sk-openai") return json({ models: [{
@@ -94,6 +98,25 @@ test("网页登录复用现有分组密钥，按真实分组选择 Responses 与
   assert.deepEqual(models["gpt-test"].variants, { high: { reasoningEffort: "high" } })
   assert.ok(f.calls.some(call => call.query.get("client_version") === "0.158.0"))
   assert.ok(!f.calls.some(call => call.path === "/api/v1/keys" && call.method !== "GET"))
+})
+
+test("网页登录和 API Key 均可读取余额与今日用量，不提交签到", async t => {
+  const f = await fixture(t)
+  for (const auth of [f.auth, { type: "api", key: "sk-openai" }]) {
+    const result = await f.plugin.auth.usage(async () => auth)
+    assert.equal(result.balance, "40.25 USD")
+    assert.deepEqual(result.windows, [
+      { name: "账户余额", balance: 40.25, unit: "USD" },
+      { name: "今日消费", aside: true, display: "0.1250 USD · 3 次请求 · 256 tokens" },
+    ])
+    assert.equal(f.calls.at(-1).headers.authorization, "Bearer sk-openai")
+    assert.equal(f.calls.at(-1).query.get("timezone"), "Asia/Shanghai")
+  }
+  assert.equal(f.state.claims, 0)
+  f.state.balance = 0
+  assert.equal((await f.plugin.auth.usage(async () => f.auth)).balance, "0.00 USD")
+  f.state.balance = "invalid"
+  assert.deepEqual(await f.plugin.auth.usage(async () => f.auth), { error: "轻享AI 额度或用量格式异常", windows: [] })
 })
 
 test("Responses 注入 Codex 身份并使用 OpenAI 分组密钥，保留完整请求", async t => {

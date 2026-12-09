@@ -146,6 +146,20 @@ export function createSiteClient(panelBase, baseUrl, options = {}) {
       })).filter(value => value.id)
     },
 
+    async usage(key, signal) {
+      const data = await request(`${baseUrl}/usage?timezone=Asia%2FShanghai`, { apiKey: key, signal })
+      const balance = Number(data.balance)
+      const todayCost = Number(data.usage?.today?.actual_cost)
+      const todayRequests = Number(data.usage?.today?.requests)
+      const todayTokens = Number(data.usage?.today?.total_tokens)
+      if (!Number.isFinite(balance) || !Number.isFinite(todayCost) || todayCost < 0 ||
+          !Number.isSafeInteger(todayRequests) || todayRequests < 0 ||
+          !Number.isSafeInteger(todayTokens) || todayTokens < 0) {
+        throw new Error("轻享AI 额度或用量格式异常")
+      }
+      return { balance, todayCost, todayRequests, todayTokens, unit: data.unit ?? "USD", plan: data.planName ?? "钱包余额" }
+    },
+
     async refresh(refreshToken, signal) {
       const data = await request(`${panelBase}/api/v1/auth/refresh`, {
         method: "POST", body: { refresh_token: refreshToken }, signal,

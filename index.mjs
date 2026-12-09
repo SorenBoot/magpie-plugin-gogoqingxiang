@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto"
+import { readFileSync } from "node:fs"
 import { CLIENTS, SITE, clientHeaders, createSiteClient, parseSession } from "./api.mjs"
 import { openBrowserSession } from "./browser.mjs"
 
@@ -133,6 +134,22 @@ export const GogoQingxiangPlugin = async (input = {}, options = {}) => {
     }
   }
 
+  async function usage(getAuth, _provider, { signal } = {}) {
+    const auth = await getAuth()
+    if (!keyOf(auth)) return { error: "账号未登录", windows: [] }
+    try {
+      const data = await api.usage(keyOf(auth), signal)
+      return {
+        user: auth.accountId, plan: data.plan, balance: `${data.balance.toFixed(2)} ${data.unit}`,
+        windows: [
+          { name: "账户余额", balance: data.balance, unit: data.unit },
+          { name: "今日消费", aside: true,
+            display: `${data.todayCost.toFixed(4)} ${data.unit} · ${data.todayRequests} 次请求 · ${data.todayTokens} tokens` },
+        ],
+      }
+    } catch (error) { return { error: error.message, windows: [] } }
+  }
+
   async function checkin(getAuth) {
     const auth = await getAuth()
     if (!auth.panelToken) return { outcome: "ineligible", message: "请使用浏览器或网页令牌登录后签到" }
@@ -167,9 +184,10 @@ export const GogoQingxiangPlugin = async (input = {}, options = {}) => {
     },
     auth: {
       provider: PROVIDER,
+      icon: `data:image/svg+xml;base64,${readFileSync(new URL("./icon.svg", import.meta.url)).toString("base64")}`,
       refreshLead: 300000,
       async refresh(auth) { return auth.refresh ? renew(auth) : {} },
-      loader, checkin,
+      loader, usage, checkin,
       methods: [
         {
           type: "oauth", label: "轻享AI浏览器登录（支持签到）",

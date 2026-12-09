@@ -37,6 +37,10 @@ test("真实 Magpie 宿主保存账号、识别双协议模型、签到并在重
       { id: 1, group_id: 1, key: "sk-codex-host-test", status: "active" },
       { id: 2, group_id: 2, key: "sk-claude-host-test", status: "active" },
     ] })
+    if (url.pathname === "/v1/usage" && token === "sk-codex-host-test") return json({
+      balance: 40.25, unit: "USD", planName: "钱包余额",
+      usage: { today: { actual_cost: 0, requests: 0, total_tokens: 0 } },
+    })
     if (url.pathname === "/v1/models" && token === "sk-codex-host-test") return json({ models: [
       { slug: "gpt-test", display_name: "GPT Test", supported_reasoning_levels: [{ effort: "high" }] },
     ] })
@@ -116,7 +120,8 @@ test("真实 Magpie 宿主保存账号、识别双协议模型、签到并在重
   const initial = (await rpc("providers")).find(provider => provider.id === "gogoqingxiang")
   assert.equal(initial.methods.length, 3)
   assert.equal(initial.checkin, true)
-  assert.equal(initial.usage, false)
+  assert.equal(initial.usage, true)
+  assert.match(initial.icon, /^data:image\/svg\+xml;base64,/)
   const login = await rpc("apiKey", { provider: "gogoqingxiang", method: 2, inputs: {
     accessToken: JSON.stringify({ access_token: "web-host-test", expires_at: Date.now() + 3600000 }),
   } })
@@ -125,6 +130,9 @@ test("真实 Magpie 宿主保存账号、识别双协议模型、签到并在重
   assert.equal(signedIn.signedIn, true)
   assert.equal(signedIn.models.find(model => model.id === "gpt-test").npm, "@ai-sdk/openai")
   assert.equal(signedIn.models.find(model => model.id === "claude-test").npm, "@ai-sdk/anthropic")
+  const wallet = await rpc("usage", { provider: "gogoqingxiang", account: login.account })
+  assert.equal(wallet.balance, "40.25 USD")
+  assert.equal(wallet.windows[0].balance, 40.25)
   for (const [id, path, payload, responseId] of [
     ["gpt-test", "/responses", { model: "gpt-test", input: "hello", store: false }, "codex-response"],
     ["claude-test", "/messages", { model: "claude-test", system: "Keep the user's instructions", messages: [{ role: "user", content: "hello" }], max_tokens: 16 }, "claude-response"],
@@ -165,6 +173,7 @@ test("真实 Magpie 宿主保存账号、识别双协议模型、签到并在重
   const restored = (await rpc("providers")).find(provider => provider.id === "gogoqingxiang")
   assert.equal(restored.signedIn, true)
   assert.deepEqual(restored.models.map(model => model.id).sort(), ["claude-test", "gpt-test"])
+  assert.equal((await rpc("usage", { provider: "gogoqingxiang", account: login.account })).balance, "40.25 USD")
   assert.equal((await rpc("checkin", { provider: "gogoqingxiang", account: login.account })).outcome, "done")
   assert.equal(state.claims, 1)
   assert.deepEqual(unexpected, [])
