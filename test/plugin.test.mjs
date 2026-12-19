@@ -8,6 +8,14 @@ async function fixture(t) {
   const state = {
     token: "web-valid", claimed: false, enabled: true, claims: 0, refreshes: 0, failClaim: false, balance: 40.25,
     createDenied: false,
+    keyRequests: [],
+    validTokens: [],
+    idempotency: new Map(),
+    idempotencyPending: new Map(),
+    idempotencyConflict: true,
+    conflictDelay: 1050,
+    replayStaleFor: 0,
+    staleReplay: new Map(),
     groups: [
       { id: 1, name: "GPT", platform: "openai", status: "active" },
       { id: 2, name: "Claude", platform: "anthropic", status: "active", claude_code_only: true },
@@ -24,8 +32,8 @@ async function fixture(t) {
     const body = raw ? JSON.parse(raw) : undefined
     const url = new URL(request.url, "http://localhost")
     calls.push({ path: url.pathname, query: url.searchParams, method: request.method, headers: request.headers, raw, body })
-    const json = (data, status = 200) => {
-      response.writeHead(status, { "content-type": "application/json" })
+    const json = (data, status = 200, headers = {}) => {
+      response.writeHead(status, { "content-type": "application/json", ...headers })
       response.end(JSON.stringify(data))
     }
     const panel = data => json({ code: 0, data })
@@ -35,7 +43,9 @@ async function fixture(t) {
       state.token = "web-new"
       return panel({ access_token: state.token, refresh_token: "refresh-new", expires_in: 3600 })
     }
-    if (url.pathname.startsWith("/api/") && request.headers.authorization !== `Bearer ${state.token}`) {
+    if (url.pathname.startsWith("/api/") && !new Set([
+      state.token, ...state.validTokens,
+    ]).has(request.headers.authorization?.slice(7))) {
       return json({ code: "UNAUTHORIZED", message: "Expired session" }, 401)
     }
     if (url.pathname === "/api/v1/auth/me") return panel({ id: 7, email: "gogo@example.test" })
@@ -45,10 +55,34 @@ async function fixture(t) {
     })
     if (url.pathname === "/api/v1/keys" && request.method === "POST") {
       if (state.createDenied) return json({ code: "FORBIDDEN", message: "Key creation is disabled" }, 403)
-      await new Promise(done => setTimeout(done, 15))
-      const created = { id: state.keys.length + 1, key: `sk-group-${body.group_id}`, group_id: body.group_id, status: "active" }
-      state.keys.push(created)
-      return panel(created)
+      const idempotencyKey = request.headers["idempotency-key"]
+      const stale = state.replayStaleFor === body.group_id ? state.staleReplay.get(body.group_id) : undefined
+      if (stale) {
+        state.keyRequests.push({ groupId: body.group_id, idempotencyKey, replay: true, stale: true })
+        return panel(stale)
+      }
+      const processing = state.idempotencyPending.get(idempotencyKey)
+      if (state.idempotencyConflict && processing) {
+        state.keyRequests.push({ groupId: body.group_id, idempotencyKey, conflict: true })
+        return json({
+          code: 409, reason: "IDEMPOTENCY_IN_PROGRESS", message: "idempotent request is still processing",
+        }, 409, { "retry-after": "1" })
+      }
+      const replay = state.idempotency.get(idempotencyKey) ?? await state.idempotencyPending.get(idempotencyKey)
+      if (replay) {
+        state.keyRequests.push({ groupId: body.group_id, idempotencyKey, replay: true })
+        return panel(replay)
+      }
+      const pending = new Promise(done => setTimeout(done, state.conflictDelay)).then(() => {
+        state.keyRequests.push({ groupId: body.group_id, idempotencyKey, replay: false })
+        const id = Math.max(0, ...state.keys.map(key => key.id)) + 1
+        const created = { id, key: `sk-group-${body.group_id}`, group_id: body.group_id, status: "active" }
+        state.keys.push(created)
+        state.idempotency.set(idempotencyKey, created)
+        return created
+      }).finally(() => state.idempotencyPending.delete(idempotencyKey))
+      state.idempotencyPending.set(idempotencyKey, pending)
+      return panel(await pending)
     }
     if (url.pathname === "/api/v1/check-in/status") return panel({
       enabled: state.enabled, checked_in_today: state.claimed, current_streak: state.claimed ? 2 : 1,
@@ -88,16 +122,19 @@ async function fixture(t) {
   })
   const origin = `http://127.0.0.1:${server.address().port}`
   const auth = {}
-  const plugin = await GogoQingxiangPlugin({ client: { auth: {
+  const plugins = []
+  const createPlugin = async () => GogoQingxiangPlugin({ client: { auth: {
     async set({ body }) { Object.assign(auth, body) },
   } } }, { baseUrl: origin + "/v1" })
+  const plugin = await createPlugin()
+  plugins.push(plugin)
   const signed = await plugin.auth.methods[2].authorize({ accessToken: JSON.stringify({
     access_token: "web-valid", refresh_token: "refresh-valid",
   }) })
   assert.equal(signed.type, "success", signed.error)
   Object.assign(auth, signed)
   const loader = await plugin.auth.loader(async () => auth)
-  return { origin, auth, plugin, loader, calls, state }
+  return { origin, auth, plugin, plugins, createPlugin, loader, calls, state }
 }
 
 test("网页登录复用现有分组密钥，按真实分组选择 Responses 与 Messages", async t => {
@@ -123,6 +160,92 @@ test("并发刷新同一账号不会重复创建分组密钥", async t => {
   ])
   assert.deepEqual(f.calls.filter(call => call.path === "/api/v1/keys" && call.method === "POST")
     .map(call => call.body.group_id), [1, 2])
+})
+
+test("两个插件实例并发刷新同一账号也只创建每个分组一份密钥", async t => {
+  const f = await fixture(t)
+  f.state.keys = []
+  const second = await f.createPlugin()
+  const authA = structuredClone(f.auth)
+  const authB = {
+    ...structuredClone(f.auth), panelToken: "web-second-valid",
+    metadata: { ...structuredClone(f.auth.metadata), keyGeneration: 99 },
+  }
+  f.state.validTokens = [f.state.token, authB.panelToken]
+  f.calls.length = 0
+  await Promise.all([
+    f.plugin.provider.models({ models: {} }, { auth: authA, refresh: true }),
+    new Promise(done => setTimeout(done, 1)).then(() =>
+      second.provider.models({ models: {} }, { auth: authB, refresh: true })),
+  ])
+  assert.equal(f.state.keys.length, 2)
+  assert.equal(f.state.keyRequests.filter(request => !request.replay && !request.conflict && !request.stale).length, 2)
+  for (const groupId of [1, 2]) {
+    const requests = f.state.keyRequests.filter(request => request.groupId === groupId)
+    assert.ok(requests.length >= 2)
+    assert.equal(new Set(requests.map(request => request.idempotencyKey)).size, 1)
+    assert.equal(requests.filter(request =>
+      !request.replay && !request.conflict && !request.stale).length, 1)
+    assert.ok(requests.some(request => request.conflict))
+    assert.ok(requests.some(request => request.replay))
+  }
+})
+
+test("主密钥失效时刷新会恢复额度密钥", async t => {
+  const f = await fixture(t)
+  const stale = "sk-deleted-main"
+  f.state.keys = [{ ...f.state.keys[0], status: "inactive" }, f.state.keys[1]]
+  f.auth.access = stale
+  f.auth.metadata.routes = f.auth.metadata.routes.map(route =>
+    route.groupId === 1 ? { ...route, key: stale } : route)
+  f.auth.metadata.modelRoutes = Object.fromEntries(
+    Object.entries(f.auth.metadata.modelRoutes).map(([id, route]) =>
+      [id, route.groupId === 1 ? { ...route, key: stale } : route]))
+  f.calls.length = 0
+  const models = await f.plugin.provider.models({ models: {} }, { auth: f.auth, refresh: true })
+  assert.ok(models["gpt-test--g1"])
+  assert.equal(f.auth.metadata.routes.find(route => route.groupId === 1).key, "sk-group-1")
+  assert.equal(f.auth.access, "sk-group-1")
+  await f.plugin.auth.usage(async () => f.auth)
+  assert.equal(f.calls.find(call => call.path === "/v1/usage").headers.authorization, "Bearer sk-group-1")
+})
+
+test("主 Key 有效时次级 Key 删除后会通过服务端重放结果恢复", async t => {
+  const f = await fixture(t)
+  f.state.groups.push(
+    { id: 3, name: "GPT 备用", platform: "openai", status: "active" },
+  )
+  const signed = await f.plugin.auth.methods[2].authorize({ accessToken: f.state.token })
+  assert.equal(signed.type, "success", signed.error)
+  assert.equal(signed.metadata.routes.length, 3)
+  f.state.keys = [...f.state.keys]
+
+  f.state.keys.splice(f.state.keys.findIndex(key => key.group_id === 3), 1)
+  f.state.keyRequests.length = 0
+  const models = await f.plugin.provider.models({ models: {} }, { auth: signed, refresh: true })
+  assert.ok(models["gpt-test--g3"])
+  assert.equal(f.state.keys.filter(key => key.group_id === 3).length, 1)
+  assert.equal(f.state.keyRequests.filter(request => !request.replay).length, 1)
+  assert.equal(f.state.keyRequests.filter(request => request.replay).length, 1)
+})
+
+test("目标分组恢复耗尽时刷新明确失败，不返回缺组模型", async t => {
+  const f = await fixture(t)
+  f.state.groups.push(
+    { id: 3, name: "GPT 备用", platform: "openai", status: "active" },
+  )
+  const signed = await f.plugin.auth.methods[2].authorize({ accessToken: f.state.token })
+  assert.equal(signed.type, "success", signed.error)
+  f.state.idempotencyConflict = false
+  const stale = f.state.keys.find(key => key.group_id === 3)
+  f.state.keys.splice(f.state.keys.indexOf(stale), 1)
+  f.state.staleReplay.set(3, stale)
+  f.state.replayStaleFor = 3
+  await assert.rejects(
+    f.plugin.provider.models({ models: {} }, { auth: signed, refresh: true }),
+    /分组「GPT 备用」的 Key 仍未恢复/,
+  )
+  assert.equal(f.state.keyRequests.filter(request => request.groupId === 3 && request.stale).length, 4)
 })
 
 test("零 Key 账号自动覆盖动态分组，刷新复用密钥且模型使用所属分组", async t => {
@@ -332,5 +455,6 @@ test("网页令牌没有可用分组且不能创建时登录失败", async t => 
   f.state.createDenied = true
   const result = await f.plugin.auth.methods[2].authorize({ accessToken: "web-valid" })
   assert.equal(result.type, "failed")
-  assert.match(result.error, /分组「GPT」.*Key 数量或每小时创建限制/)
+  assert.match(result.error, /分组「GPT」.*Key creation is disabled/)
+  assert.doesNotMatch(result.error, /数量|每小时/)
 })

@@ -1,6 +1,6 @@
 {
   "name": "magpie-plugin-gogoqingxiang",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "description": "轻享AI Magpie 插件，支持 Codex / Claude Code 客户端、额度查询与每日签到",
   "type": "module",
   "main": "./index.mjs",
@@ -9,12 +9,35 @@
     "url": "git+https://github.com/SorenBoot/magpie-plugin-gogoqingxiang.git"
   },
   "homepage": "https://github.com/SorenBoot/magpie-plugin-gogoqingxiang#readme",
-  "bugs": { "url": "https://github.com/SorenBoot/magpie-plugin-gogoqingxiang/issues" },
-  "engines": { "node": ">=22" },
-  "scripts": { "test": "node --test" },
-  "files": ["index.mjs", "api.mjs", "browser.mjs", "icon.svg", "README.md", "LICENSE"],
+  "bugs": {
+    "url": "https://github.com/SorenBoot/magpie-plugin-gogoqingxiang/issues"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "test": "node --test"
+  },
+  "files": [
+    "index.mjs",
+    "api.mjs",
+    "browser.mjs",
+    "icon.svg",
+    "README.md",
+    "LICENSE"
+  ],
   "license": "MIT",
-  "keywords": ["magpie", "magpie-plugin", "gogoqingxiang", "daily-checkin", "openai-responses", "opencode-plugin", "codex", "claude-code", "anthropic"],
+  "keywords": [
+    "magpie",
+    "magpie-plugin",
+    "gogoqingxiang",
+    "daily-checkin",
+    "openai-responses",
+    "opencode-plugin",
+    "codex",
+    "claude-code",
+    "anthropic"
+  ],
   "magpie": {
     "name": "轻享AI",
     "summary": {

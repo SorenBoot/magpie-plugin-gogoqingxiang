@@ -7,6 +7,27 @@ const PROVIDER = "gogoqingxiang"
 const keyOf = auth => auth?.key ?? auth?.access
 const CLAUDE_IDENTITY = "You are Claude Code, Anthropic's official CLI for Claude."
 const effortOrder = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]
+const idempotencyKey = (accountKey, groupId, state) => createHash("sha256")
+  .update(`gogoqingxiang:${accountKey}:${groupId}:${state}`).digest("hex")
+const keyState = (keys, groupId) => keys.filter(key => key.groupId === groupId)
+  .sort((left, right) => left.id - right.id)
+  .map(key => `${key.id}:${key.active ? "active" : "inactive"}`)
+  .join(",") || "none"
+const creationError = (group, error) => {
+  const detail = error.reason ?? error.code
+  if (error.status === 401) return new Error(`轻享AI 网页会话已过期，无法为分组「${group.name}」创建 Key，请重新登录`)
+  if (detail === "API_KEY_COUNT_EXCEEDED") {
+    return new Error(`轻享AI 分组「${group.name}」的 Key 数量已达上限，请删除不用的 Key 后刷新模型`)
+  }
+  if (detail === "API_KEY_CREATE_RATE_LIMITED") {
+    return new Error(`轻享AI 分组「${group.name}」的 Key 每小时创建次数已达上限，请稍后刷新模型`)
+  }
+  if (detail === "IDEMPOTENCY_STORE_UNAVAILABLE") {
+    return new Error(`轻享AI 暂时无法安全创建分组「${group.name}」的 Key，请稍后刷新模型`)
+  }
+  return new Error(`轻享AI 无法为分组「${group.name}」创建 Key：${error.message}`)
+}
+const delay = milliseconds => new Promise(done => setTimeout(done, milliseconds))
 
 function reasoningLevels(model, route) {
   const verified = route.client === "codex" && route.groupId === 34 && model.id === "gpt-6.3-astra"
@@ -55,33 +76,69 @@ export const GogoQingxiangPlugin = async (input = {}, options = {}) => {
     }
   }
 
-  async function syncRoutes(token, signal) {
+  async function syncRoutes(token, accountKey, fallbackKey, signal) {
     const [groups, keys] = await Promise.all([api.groups(token, signal), api.keys(token, signal)])
     const supported = groups.filter(group => group.platform === "openai" || group.platform === "anthropic")
-    const missing = supported.filter(group => !keys.some(key => key.groupId === group.id && key.active))
-    for (const group of missing) {
-      await api.createKey(token, `Magpie · ${group.name}`, group.id, signal).catch(error => {
-        throw new Error(`轻享AI 无法为分组「${group.name}」创建 Key：${error.message}。请检查该分组的 Key 数量或每小时创建限制`)
-      })
+    const active = keys.filter(key => key.active)
+    const fallback = active.find(key => key.key === fallbackKey)
+    const withKeys = new Set(active.map(key => key.groupId))
+    if (fallback) withKeys.add(fallback.groupId)
+    const missing = supported.filter(group => !withKeys.has(group.id)).map(group => ({
+      group, state: keyState(keys, group.id), createdKey: String(keys.filter(key => key.groupId === group.id)
+        .map(key => key.key).sort().join(",") || "missing"),
+    }))
+
+    const create = async item => {
+      const { group, state, createdKey } = item
+      const requestKey = idempotencyKey(accountKey, group.id, `${state}:${createdKey}`)
+      for (let attempt = 0; ; attempt++) {
+        try {
+          const result = await api.createKey(token, `Magpie · ${group.name}`, group.id, requestKey, signal)
+          item.createdKey = result.key
+          return
+        } catch (error) {
+          if (!["IDEMPOTENCY_IN_PROGRESS", "IDEMPOTENCY_RETRY_BACKOFF"].includes(error.reason) || attempt >= 5) {
+            throw creationError(group, error)
+          }
+          const seconds = error.retryAfter ?? Math.min(1, (attempt + 1) / 10)
+          await delay(Math.min(5000, Math.max(100, seconds * 1000)))
+        }
+      }
     }
-    const latest = missing.length ? await api.keys(token, signal) : keys
-    return supported.flatMap(group => {
+
+    let latest = keys
+    for (const item of missing) await create(item)
+    if (missing.length) latest = await api.keys(token, signal)
+
+    for (let recovery = 0; recovery < 3; recovery++) {
+      const unresolved = missing.filter(item =>
+        !latest.some(key => key.groupId === item.group.id && key.active) || !item.createdKey)
+      if (!unresolved.length) break
+      for (const item of unresolved) await create(item)
+      latest = await api.keys(token, signal)
+    }
+
+    const routes = supported.map(group => {
       const selected = latest.find(key => key.groupId === group.id && key.active)
-      if (!selected) return []
-      return [{
+      if (!selected) throw new Error(`轻享AI 分组「${group.name}」的 Key 仍未恢复，请稍后刷新模型`)
+      return {
         key: selected.key, client: group.platform === "openai" ? "codex" : "claude-code",
         group: group.name, groupId: group.id, rate: group.rate, maxEffort: group.maxEffort,
-      }]
+      }
     })
+    if (!routes.length) throw new Error("轻享AI 当前没有可用的 OpenAI 或 Anthropic 分组 Key")
+    return { routes }
   }
 
-  async function routes(token, signal) {
-    const pending = routeSyncs.get(token) ?? syncRoutes(token, signal)
-    routeSyncs.set(token, pending)
+  async function routes(token, accountKey, fallbackKey, signal) {
+    const scope = String(accountKey)
+    const pending = routeSyncs.get(scope) ?? syncRoutes(
+      token, accountKey, fallbackKey, signal)
+    routeSyncs.set(scope, pending)
     try {
       return await pending
     } finally {
-      if (routeSyncs.get(token) === pending) routeSyncs.delete(token)
+      if (routeSyncs.get(scope) === pending) routeSyncs.delete(scope)
     }
   }
 
@@ -113,16 +170,14 @@ export const GogoQingxiangPlugin = async (input = {}, options = {}) => {
 
   async function signIn(session, signal) {
     const profile = await api.profile(session.accessToken, signal)
-    const available = await routes(session.accessToken, signal)
-    if (!available.length) throw new Error("轻享AI未返回可接入的 OpenAI 或 Anthropic 分组")
-    const listed = await catalog(available, signal)
+    const synced = await routes(session.accessToken, profile.id, "", signal)
+    const listed = await catalog(synced.routes, signal)
     if (!Object.keys(listed.models).length) throw new Error("轻享AI未返回可用模型，请检查密钥分组")
     return {
-      type: "success", access: available[0].key, panelToken: session.accessToken,
+      type: "success", access: synced.routes[0].key, panelToken: session.accessToken,
       refresh: session.refreshToken, expires: session.expiresAt, accountId: profile.email,
       metadata: {
-        userId: profile.id, email: profile.email,
-        routes: available, modelRoutes: listed.modelRoutes,
+        userId: profile.id, email: profile.email, routes: synced.routes, modelRoutes: listed.modelRoutes,
       },
     }
   }
@@ -286,10 +341,22 @@ export const GogoQingxiangPlugin = async (input = {}, options = {}) => {
       id: PROVIDER,
       async models(provider, { auth, signal, refresh } = {}) {
         if (!keyOf(auth)) return provider.models
-        const available = refresh && auth.panelToken
-          ? await withSession(auth, token => routes(token, signal), signal) : auth.metadata.routes
+        const synced = refresh && auth.panelToken
+          ? await withSession(auth, token => routes(
+            token, auth.metadata.userId, keyOf(auth), signal), signal)
+          : undefined
+        const available = synced?.routes ?? auth.metadata.routes
+        if (!available.length) throw new Error("轻享AI 当前没有可用的 OpenAI 或 Anthropic 分组 Key")
         const listed = await catalog(available, signal)
-        const updated = { ...auth, ...sessions.get(auth.refresh), metadata: { ...auth.metadata, routes: available, modelRoutes: listed.modelRoutes } }
+        const current = { ...auth, ...sessions.get(auth.refresh) }
+        const master = keyOf(auth)
+        const access = available.some(route => route.key === master) ? master : available[0].key
+        const canRefreshKeys = auth.panelToken && (!auth.metadata.routes.some(route => route.key === master) ||
+          !available.some(route => route.key === master))
+        const next = canRefreshKeys ? { ...current, access } : current
+        const updated = { ...next, metadata: {
+          ...next.metadata, routes: available, modelRoutes: listed.modelRoutes,
+        } }
         await save(updated)
         return listed.models
       },

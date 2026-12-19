@@ -27,11 +27,13 @@ export function clientHeaders(client, source, options = {}) {
 }
 
 export class SiteError extends Error {
-  constructor(message, status, code) {
+  constructor(message, status, code, retryAfter) {
     super(message)
     this.name = "SiteError"
     this.status = status
     this.code = code
+    this.reason = typeof code === "string" ? code : undefined
+    this.retryAfter = Number(retryAfter) > 0 ? Number(retryAfter) : undefined
   }
 }
 
@@ -73,7 +75,7 @@ export function createSiteClient(panelBase, baseUrl, options = {}) {
     }
     if (!response.ok || typeof payload.code === "number" && payload.code !== 0) {
       throw new SiteError(payload.message ?? payload.error?.message ?? `轻享AI HTTP ${response.status}`,
-        response.status, payload.error?.code ?? payload.code)
+        response.status, payload.reason ?? payload.error?.code ?? payload.code, response.headers.get("retry-after"))
     }
     return payload.code === 0 ? payload.data : payload
   }
@@ -134,11 +136,17 @@ export function createSiteClient(panelBase, baseUrl, options = {}) {
       }
     },
 
-    async createKey(token, name, groupId, signal) {
-      return request(`${panelBase}/api/v1/keys`, {
+    async createKey(token, name, groupId, idempotencyKey, signal) {
+      const data = await request(`${panelBase}/api/v1/keys`, {
         token, method: "POST", body: { name, group_id: groupId }, signal,
-        headers: { "X-User-UI-Request": "1" },
+        headers: { "X-User-UI-Request": "1", "Idempotency-Key": idempotencyKey },
       })
+      const id = Number(data.id)
+      if (!Number.isSafeInteger(id) || id < 1 || typeof data.key !== "string" || !data.key ||
+          typeof data.status !== "string") {
+        throw new Error("轻享AI 创建 Key 后未返回有效结果")
+      }
+      return { id, key: data.key, status: data.status }
     },
 
     async models(key, client, signal) {
