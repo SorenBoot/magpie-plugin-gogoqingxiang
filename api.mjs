@@ -98,6 +98,9 @@ export function createSiteClient(panelBase, baseUrl, options = {}) {
       return data.filter(group => group.status === undefined || group.status === "active")
         .map(group => ({
           id: Number(group.id), name: String(group.name ?? group.id), platform: String(group.platform ?? ""),
+          rate: group.rate_multiplier != null && Number.isFinite(Number(group.rate_multiplier))
+            ? Number(group.rate_multiplier) : undefined,
+          maxEffort: group.max_reasoning_effort,
         })).filter(group => Number.isSafeInteger(group.id) && group.id > 0)
     },
 

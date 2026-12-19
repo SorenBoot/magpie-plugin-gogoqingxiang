@@ -11,11 +11,11 @@ magpie plugin add github:SorenBoot/magpie-plugin-gogoqingxiang
 magpie plugin login gogoqingxiang
 ```
 
-本地源码安装可在本项目目录执行 `magpie plugin add .`，也可在 Magpie 插件页添加目录。登录成功后，模型显示为 `gogoqingxiang/<站点实际模型 ID>`。
+本地源码安装可在本项目目录执行 `magpie plugin add .`，也可在 Magpie 插件页添加目录。已有网页登录账号升级后，请在 Magpie 中手动刷新一次轻享AI的模型列表，以获取分组编号和倍率。旧版通过网页令牌指定了单个 Key 的账号，请重新登录并再次指定该 Key。
 
 ## GitHub 仓库与发现
 
-仓库为 [SorenBoot/magpie-plugin-gogoqingxiang](https://github.com/SorenBoot/magpie-plugin-gogoqingxiang)，版本为 `0.1.2`，是独立维护的第三方插件。
+仓库为 [SorenBoot/magpie-plugin-gogoqingxiang](https://github.com/SorenBoot/magpie-plugin-gogoqingxiang)，版本为 `0.1.3`，是独立维护的第三方插件。
 
 Topics 为 `daily-checkin`、`magpie`、`magpie-plugin`、`openai-responses`、`opencode-plugin`、`gogoqingxiang`、`codex`、`claude-code`、`anthropic`。其中 `magpie-plugin` 用于 Magpie 的非官方 GitHub 插件发现，显示时间受 GitHub 索引和目录缓存刷新影响。
 
@@ -46,6 +46,12 @@ copy(JSON.stringify({
 `refresh_token` 可选，缺少时需要在会话过期后重新登录。会话续期通过 Magpie 保存回对应账号。模型使用 API Key，签到使用网页令牌，两种凭据分别保存。
 
 浏览器可通过 `GOGOQINGXIANG_BROWSER` 指定可执行文件，临时目录父目录可通过 `GOGOQINGXIANG_PROFILE` 指定。默认位于用户数据目录下的 `magpie/gogoqingxiang-browser`。
+
+## 选择分组和思考等级
+
+浏览器或网页令牌登录后，同一模型在不同分组分别显示，名称包含分组名和网站提供的倍率。选中 `gogoqingxiang/<模型 ID>--g<分组编号>` 后，插件默认使用该组的第一个启用密钥，向网站发送原始模型 ID。网页令牌登录时若指定了 Key，刷新模型后仍只使用该 Key 并显示对应分组。分组失效时需刷新列表并重新选择。旧配置中的原始模型 ID 仍匹配第一个提供它的分组。单独使用 API Key 登录时保留原始模型 ID。
+
+思考等级优先使用网站模型目录，并按分组上限筛选。第 34 组的 `gpt-6.3-astra` 在目录仅列出 `none` 或未列出档位时，补充已实测的 `low`、`medium`、`high`、`xhigh`、`max`。其他分组不套用这项设置。
 
 ## Codex 与 Claude Code
 
@@ -104,6 +110,6 @@ $env:MAGPIE_BUN = '<Magpie Bun 可执行文件>'
 npm test
 ```
 
-2026-12-08 已通过本地接口测试、真实 Edge 登录隔离与清理测试，以及真实 Magpie 宿主加载、双协议模型识别、账号保存和重启恢复测试。2026-12-09 已使用真实账号验证当日签到、签到状态与余额查询；真实模型调用尚未验证。
+2026-12-08 已通过本地接口测试、真实 Edge 登录隔离与清理测试，以及真实 Magpie 宿主加载、双协议模型识别、账号保存和重启恢复测试。2026-12-09 已使用真实账号验证当日签到、签到状态与余额查询。2026-12-19 实测 GPT-6.3 Astra 回传五档思考参数，GPT-6.1 Sol 回传 `high`。Claude Opus 5.5 的默认请求和 `high` 请求均返回 502，尚未确认可用档位。
 
 安装包只包含运行文件、说明和许可证。`.local/` 为本地测试文件目录，不进入安装包。

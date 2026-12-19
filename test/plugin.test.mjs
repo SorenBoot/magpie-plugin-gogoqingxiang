@@ -93,11 +93,28 @@ test("网页登录复用现有分组密钥，按真实分组选择 Responses 与
   const f = await fixture(t)
   const models = await f.plugin.provider.models({ models: {} }, { auth: f.auth })
   assert.equal(f.auth.accountId, "gogo@example.test")
-  assert.equal(models["gpt-test"].api.npm, "@ai-sdk/openai")
-  assert.equal(models["claude-test"].api.npm, "@ai-sdk/anthropic")
-  assert.deepEqual(models["gpt-test"].variants, { high: { reasoningEffort: "high" } })
+  assert.equal(models["gpt-test--g1"].api.npm, "@ai-sdk/openai")
+  assert.equal(models["claude-test--g2"].api.npm, "@ai-sdk/anthropic")
+  assert.deepEqual(models["gpt-test--g1"].variants, { high: { reasoningEffort: "high" } })
   assert.ok(f.calls.some(call => call.query.get("client_version") === "0.158.0"))
   assert.ok(!f.calls.some(call => call.path === "/api/v1/keys" && call.method !== "GET"))
+})
+
+test("网页令牌登录指定密钥后，手动刷新只保留所选分组", async t => {
+  const f = await fixture(t)
+  const auth = await f.plugin.auth.methods[2].authorize({ accessToken: f.state.token, apiKey: f.state.keys[1].key })
+  assert.equal(auth.type, "success")
+  const models = await f.plugin.provider.models({ models: {} }, { auth, refresh: true })
+  assert.deepEqual(Object.keys(models), ["claude-test--g2"])
+  assert.equal(f.auth.metadata.routes.length, 1)
+})
+
+test("失效的分组不能回退到默认密钥", async t => {
+  const f = await fixture(t)
+  await assert.rejects(f.loader.fetch(f.origin + "/v1/responses", {
+    method: "POST", body: JSON.stringify({ model: "gpt-test--g99", input: "hello" }),
+  }), /没有此分组模型/)
+  assert.ok(!f.calls.some(call => call.path === "/v1/responses"))
 })
 
 test("网页登录和 API Key 均可读取余额与今日用量，不提交签到", async t => {

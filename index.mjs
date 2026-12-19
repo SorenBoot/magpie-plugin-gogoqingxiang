@@ -6,6 +6,17 @@ import { openBrowserSession } from "./browser.mjs"
 const PROVIDER = "gogoqingxiang"
 const keyOf = auth => auth?.key ?? auth?.access
 const CLAUDE_IDENTITY = "You are Claude Code, Anthropic's official CLI for Claude."
+const effortOrder = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]
+
+function reasoningLevels(model, route) {
+  const verified = route.client === "codex" && route.groupId === 34 && model.id === "gpt-6.3-astra"
+    && model.reasoningLevels.every(level => level === "none")
+  const levels = verified ? ["none", "low", "medium", "high", "xhigh", "max"] : model.reasoningLevels
+  const maximum = effortOrder.indexOf(route.maxEffort)
+  if (maximum < 0) return levels
+  const allowed = effortOrder.slice(0, maximum + 1)
+  return levels.filter(level => allowed.includes(level))
+}
 
 export const GogoQingxiangPlugin = async (input = {}, options = {}) => {
   const baseUrl = new URL(options.baseUrl ?? `${SITE}/v1`).href.replace(/\/+$/, "")
@@ -52,7 +63,10 @@ export const GogoQingxiangPlugin = async (input = {}, options = {}) => {
       .flatMap(group => {
         const selected = keys.find(key => key.groupId === group.id && key.active && (!explicit || key.key === explicit))
         if (!selected) return []
-        return [{ key: selected.key, client: group.platform === "openai" ? "codex" : "claude-code", group: group.name }]
+        return [{
+          key: selected.key, client: group.platform === "openai" ? "codex" : "claude-code",
+          group: group.name, groupId: group.id, rate: group.rate, maxEffort: group.maxEffort,
+        }]
       })
   }
 
@@ -61,17 +75,22 @@ export const GogoQingxiangPlugin = async (input = {}, options = {}) => {
     const modelRoutes = {}
     for (const route of available) {
       for (const model of await api.models(route.key, route.client, signal)) {
-        if (models[model.id]) continue
-        models[model.id] = {
-          id: model.id, name: `${model.name} · ${route.group ?? (route.client === "codex" ? "Codex" : "Claude Code")}`,
-          api: { id: model.id, url: baseUrl, npm: CLIENTS[route.client].npm },
+        const id = route.groupId ? `${model.id}--g${route.groupId}` : model.id
+        const group = route.group ?? (route.client === "codex" ? "Codex" : "Claude Code")
+        const levels = reasoningLevels(model, route)
+        models[id] = {
+          id, name: `${model.name} · ${group}${route.rate == null ? "" : ` · ${route.rate}×`}`,
+          api: { id, url: baseUrl, npm: CLIENTS[route.client].npm },
+          rate: route.rate,
+          ...(id !== model.id && !modelRoutes[model.id] ? { former: [model.id] } : {}),
           limit: { context: 128000, output: 32768 },
-          ...(model.reasoningLevels.length ? {
+          ...(levels.length ? {
             reasoning: true,
-            variants: Object.fromEntries(model.reasoningLevels.map(effort => [effort, { reasoningEffort: effort }])),
+            variants: Object.fromEntries(levels.map(effort => [effort, { reasoningEffort: effort }])),
           } : {}),
         }
-        modelRoutes[model.id] = route
+        modelRoutes[id] = { ...route, model: model.id }
+        modelRoutes[model.id] ??= modelRoutes[id]
       }
     }
     return { models, modelRoutes }
@@ -86,7 +105,10 @@ export const GogoQingxiangPlugin = async (input = {}, options = {}) => {
     return {
       type: "success", access: available[0].key, panelToken: session.accessToken,
       refresh: session.refreshToken, expires: session.expiresAt, accountId: profile.email,
-      metadata: { userId: profile.id, email: profile.email, routes: available, modelRoutes: listed.modelRoutes },
+      metadata: {
+        userId: profile.id, email: profile.email, keyPinned: Boolean(explicit),
+        routes: available, modelRoutes: listed.modelRoutes,
+      },
     }
   }
 
@@ -110,6 +132,9 @@ export const GogoQingxiangPlugin = async (input = {}, options = {}) => {
         const isModelRequest = request.method === "POST" && /\/(?:responses|messages|messages\/count_tokens)\/?$/.test(url.pathname)
         const body = isModelRequest ? await request.clone().json() : undefined
         const route = auth.metadata?.modelRoutes?.[body?.model]
+        if (!route && /--g\d+$/.test(body?.model)) throw new Error("当前账号没有此分组模型，请刷新轻享AI模型列表")
+        const grouped = route?.model && route.model !== body.model
+        if (grouped) body.model = route.model
         const client = /\/messages(?:\/count_tokens)?\/?$/.test(url.pathname) ? "claude-code" : "codex"
         if (route && route.client !== client) throw new Error("此模型的轻享AI分组不支持当前请求协议，请选择对应客户端的模型")
         const key = route?.key ?? keyOf(auth)
@@ -128,6 +153,10 @@ export const GogoQingxiangPlugin = async (input = {}, options = {}) => {
           }
           identityHeaders.delete("content-length")
           return fetch(request, { headers: identityHeaders, body: JSON.stringify(payload), redirect: "manual" })
+        }
+        if (grouped) {
+          identityHeaders.delete("content-length")
+          return fetch(request, { headers: identityHeaders, body: JSON.stringify(body), redirect: "manual" })
         }
         return fetch(request, { headers: identityHeaders, redirect: "manual" })
       },
@@ -243,8 +272,9 @@ export const GogoQingxiangPlugin = async (input = {}, options = {}) => {
       id: PROVIDER,
       async models(provider, { auth, signal, refresh } = {}) {
         if (!keyOf(auth)) return provider.models
+        const explicit = auth.metadata.keyPinned ? keyOf(auth) : ""
         const available = refresh && auth.panelToken
-          ? await withSession(auth, token => routes(token, "", signal), signal) : auth.metadata.routes
+          ? await withSession(auth, token => routes(token, explicit, signal), signal) : auth.metadata.routes
         const listed = await catalog(available, signal)
         const updated = { ...auth, ...sessions.get(auth.refresh), metadata: { ...auth.metadata, routes: available, modelRoutes: listed.modelRoutes } }
         await save(updated)

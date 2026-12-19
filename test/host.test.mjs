@@ -30,19 +30,24 @@ test("真实 Magpie 宿主保存账号、识别双协议模型、签到并在重
     }
     if (url.pathname === "/api/v1/auth/me") return panel({ id: 1, email: "account@gogoqingxiang.test" })
     if (url.pathname === "/api/v1/groups/available") return panel([
-      { id: 1, name: "OpenAI", platform: "openai", status: "active" },
+      { id: 1, name: "OpenAI", platform: "openai", status: "active", rate_multiplier: 1, max_reasoning_effort: "high" },
       { id: 2, name: "Anthropic", platform: "anthropic", status: "active" },
+      { id: 34, name: "特惠", platform: "openai", status: "active", rate_multiplier: 0.07 },
     ])
-    if (url.pathname === "/api/v1/keys") return panel({ page: 1, page_size: 100, total: 2, pages: 1, items: [
+    if (url.pathname === "/api/v1/keys") return panel({ page: 1, page_size: 100, total: 3, pages: 1, items: [
       { id: 1, group_id: 1, key: "sk-codex-host-test", status: "active" },
       { id: 2, group_id: 2, key: "sk-claude-host-test", status: "active" },
+      { id: 3, group_id: 34, key: "sk-discount-test", status: "active" },
     ] })
     if (url.pathname === "/v1/usage" && token === "sk-codex-host-test") return json({
       balance: 40.25, unit: "USD", planName: "钱包余额",
       usage: { today: { actual_cost: 0, requests: 0, total_tokens: 0 } },
     })
     if (url.pathname === "/v1/models" && token === "sk-codex-host-test") return json({ models: [
-      { slug: "gpt-test", display_name: "GPT Test", supported_reasoning_levels: [{ effort: "high" }] },
+      { slug: "gpt-6.3-astra", supported_reasoning_levels: [{ effort: "high" }, { effort: "max" }] },
+    ] })
+    if (url.pathname === "/v1/models" && token === "sk-discount-test") return json({ models: [
+      { slug: "gpt-6.3-astra", supported_reasoning_levels: [{ effort: "none" }] },
     ] })
     if (url.pathname === "/v1/models" && token === "sk-claude-host-test") return json({ data: [
       { id: "claude-test", display_name: "Claude Test" },
@@ -128,14 +133,23 @@ test("真实 Magpie 宿主保存账号、识别双协议模型、签到并在重
   assert.equal(login.ok, true, login.error)
   const signedIn = (await rpc("providers")).find(provider => provider.id === "gogoqingxiang")
   assert.equal(signedIn.signedIn, true)
-  assert.equal(signedIn.models.find(model => model.id === "gpt-test").npm, "@ai-sdk/openai")
-  assert.equal(signedIn.models.find(model => model.id === "claude-test").npm, "@ai-sdk/anthropic")
+  const standard = signedIn.models.find(model => model.id === "gpt-6.3-astra--g1")
+  const discount = signedIn.models.find(model => model.id === "gpt-6.3-astra--g34")
+  assert.equal(standard.npm, "@ai-sdk/openai")
+  assert.deepEqual(standard.former, ["gpt-6.3-astra"])
+  assert.deepEqual(standard.variants, ["high"])
+  assert.equal(discount.apiId, discount.id)
+  assert.equal(discount.name, "gpt-6.3-astra · 特惠 · 0.07×")
+  assert.equal(discount.reasoning, true)
+  assert.deepEqual(discount.variants, ["none", "low", "medium", "high", "xhigh", "max"])
+  assert.equal(signedIn.models.find(model => model.id === "claude-test--g2").npm, "@ai-sdk/anthropic")
   const wallet = await rpc("usage", { provider: "gogoqingxiang", account: login.account })
   assert.equal(wallet.balance, "40.25 USD")
   assert.equal(wallet.windows[0].balance, 40.25)
   for (const [id, path, payload, responseId] of [
-    ["gpt-test", "/responses", { model: "gpt-test", input: "hello", store: false }, "codex-response"],
-    ["claude-test", "/messages", { model: "claude-test", system: "Keep the user's instructions", messages: [{ role: "user", content: "hello" }], max_tokens: 16 }, "claude-response"],
+    [standard.id, "/responses", { model: standard.id, input: "hello", store: false }, "codex-response"],
+    [discount.id, "/responses", { model: discount.id, input: "hello", reasoning: { effort: "max" } }, "codex-response"],
+    ["claude-test--g2", "/messages", { model: "claude-test--g2", system: "Keep the user's instructions", messages: [{ role: "user", content: "hello" }], max_tokens: 16 }, "claude-response"],
   ]) {
     const model = signedIn.models.find(model => model.id === id)
     const reply = await rpc("fetch", {
@@ -146,8 +160,13 @@ test("真实 Magpie 宿主保存账号、识别双协议模型、签到并在重
     assert.equal(reply.status, 200)
     assert.equal(JSON.parse(reply.body).id, responseId)
   }
-  assert.deepEqual(state.modelCalls.map(call => call.path), ["/v1/responses", "/v1/messages"])
-  const [codexCall, claudeCall] = state.modelCalls
+  assert.deepEqual(state.modelCalls.map(call => call.path), ["/v1/responses", "/v1/responses", "/v1/messages"])
+  const [codexCall, discountCall, claudeCall] = state.modelCalls
+  assert.equal(codexCall.body.model, "gpt-6.3-astra")
+  assert.equal(discountCall.body.model, "gpt-6.3-astra")
+  assert.equal(discountCall.headers.authorization, "Bearer sk-discount-test")
+  assert.equal(discountCall.body.reasoning.effort, "max")
+  assert.equal(claudeCall.body.model, "claude-test")
   assert.equal(codexCall.headers.authorization, "Bearer sk-codex-host-test")
   assert.equal(codexCall.headers.originator, "codex_cli_rs")
   assert.match(codexCall.headers["user-agent"], /^codex_cli_rs\//)
@@ -172,7 +191,7 @@ test("真实 Magpie 宿主保存账号、识别双协议模型、签到并在重
   await start()
   const restored = (await rpc("providers")).find(provider => provider.id === "gogoqingxiang")
   assert.equal(restored.signedIn, true)
-  assert.deepEqual(restored.models.map(model => model.id).sort(), ["claude-test", "gpt-test"])
+  assert.deepEqual(restored.models.map(model => model.id).sort(), ["claude-test--g2", standard.id, discount.id])
   assert.equal((await rpc("usage", { provider: "gogoqingxiang", account: login.account })).balance, "40.25 USD")
   assert.equal((await rpc("checkin", { provider: "gogoqingxiang", account: login.account })).outcome, "done")
   assert.equal(state.claims, 1)
