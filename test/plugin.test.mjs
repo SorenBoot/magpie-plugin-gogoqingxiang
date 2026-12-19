@@ -141,11 +141,15 @@ test("网页登录复用现有分组密钥，按真实分组选择 Responses 与
   const f = await fixture(t)
   const models = await f.plugin.provider.models({ models: {} }, { auth: f.auth })
   assert.equal(f.auth.accountId, "gogo@example.test")
-  assert.equal(models["gpt-test--g1"].api.npm, "@ai-sdk/openai")
-  assert.equal(models["gpt-test--g1"].name, "GPT Test · GPT")
-  assert.equal(models["claude-test--g2"].api.npm, "@ai-sdk/anthropic")
-  assert.equal(models["claude-test--g2"].name, "Claude Test · Claude")
-  assert.deepEqual(models["gpt-test--g1"].variants, { high: { reasoningEffort: "high" } })
+  assert.deepEqual(Object.keys(models), ["gpt-test", "claude-test"])
+  assert.equal(models["gpt-test"].id, "gpt-test")
+  assert.equal(models["gpt-test"].api.id, "gpt-test")
+  assert.equal(models["gpt-test"].api.npm, "@ai-sdk/openai")
+  assert.equal(models["gpt-test"].name, "GPT Test · GPT")
+  assert.equal(models["claude-test"].id, "claude-test")
+  assert.equal(models["claude-test"].api.npm, "@ai-sdk/anthropic")
+  assert.equal(models["claude-test"].name, "Claude Test · Claude")
+  assert.deepEqual(models["gpt-test"].variants, { high: { reasoningEffort: "high" } })
   assert.ok(f.calls.some(call => call.query.get("client_version") === "0.158.0"))
   assert.ok(!f.calls.some(call => call.path === "/api/v1/keys" && call.method !== "GET"))
 })
@@ -203,7 +207,7 @@ test("主密钥失效时刷新会恢复额度密钥", async t => {
       [id, route.groupId === 1 ? { ...route, key: stale } : route]))
   f.calls.length = 0
   const models = await f.plugin.provider.models({ models: {} }, { auth: f.auth, refresh: true })
-  assert.ok(models["gpt-test--g1"])
+  assert.ok(models["gpt-test"])
   assert.equal(f.auth.metadata.routes.find(route => route.groupId === 1).key, "sk-group-1")
   assert.equal(f.auth.access, "sk-group-1")
   await f.plugin.auth.usage(async () => f.auth)
@@ -223,7 +227,7 @@ test("主 Key 有效时次级 Key 删除后会通过服务端重放结果恢复"
   f.state.keys.splice(f.state.keys.findIndex(key => key.group_id === 3), 1)
   f.state.keyRequests.length = 0
   const models = await f.plugin.provider.models({ models: {} }, { auth: signed, refresh: true })
-  assert.ok(models["gpt-test--g3"])
+  assert.ok(models["gpt-test"])
   assert.equal(f.state.keys.filter(key => key.group_id === 3).length, 1)
   assert.equal(f.state.keyRequests.filter(request => !request.replay).length, 1)
   assert.equal(f.state.keyRequests.filter(request => request.replay).length, 1)
@@ -272,12 +276,12 @@ test("零 Key 账号自动覆盖动态分组，刷新复用密钥且模型使用
     { name: "Magpie · GPT 备用", group_id: 5 },
   ])
   const models = await f.plugin.provider.models({ models: {} }, { auth, refresh: true })
-  assert.deepEqual(Object.keys(models), [
-    "gpt-test--g1", "claude-test--g2", "gpt-test--g3", "claude-test--g4", "gpt-test--g5",
-  ])
+  assert.deepEqual(Object.keys(models), ["gpt-test", "claude-test"])
+  assert.equal(models["gpt-test"].name, "GPT Test · GPT")
+  assert.equal(models["claude-test"].name, "Claude Test · Claude")
   assert.equal(f.calls.filter(call => call.path === "/api/v1/keys" && call.method === "POST").length, 5)
   const loader = await f.plugin.auth.loader(async () => auth)
-  for (const [model, group] of [["gpt-test--g3", 3], ["claude-test--g4", 4]]) {
+  for (const [model, group] of [["gpt-test", 1], ["claude-test", 2]]) {
     await loader.fetch(f.origin + (model.startsWith("claude") ? "/v1/messages" : "/v1/responses"), {
       method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ model, input: "hello" }),
     })
@@ -285,12 +289,11 @@ test("零 Key 账号自动覆盖动态分组，刷新复用密钥且模型使用
   }
 })
 
-test("失效的分组不能回退到默认密钥", async t => {
+test("同名模型按分组顺序保留第一项，不覆盖旧版模型 ID", async t => {
   const f = await fixture(t)
-  await assert.rejects(f.loader.fetch(f.origin + "/v1/responses", {
-    method: "POST", body: JSON.stringify({ model: "gpt-test--g99", input: "hello" }),
-  }), /没有此分组模型/)
-  assert.ok(!f.calls.some(call => call.path === "/v1/responses"))
+  const models = await f.plugin.provider.models({ models: {} }, { auth: f.auth })
+  assert.equal(models["gpt-test"].name, "GPT Test · GPT")
+  assert.equal(f.auth.metadata.modelRoutes["gpt-test"].groupId, 1)
 })
 
 test("网页登录和 API Key 均可读取余额与今日用量，不提交签到", async t => {

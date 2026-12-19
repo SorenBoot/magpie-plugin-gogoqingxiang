@@ -15,7 +15,7 @@ magpie plugin login gogoqingxiang
 
 ## GitHub 仓库与发现
 
-仓库为 [SorenBoot/magpie-plugin-gogoqingxiang](https://github.com/SorenBoot/magpie-plugin-gogoqingxiang)，版本为 `0.1.5`，是独立维护的第三方插件。
+仓库为 [SorenBoot/magpie-plugin-gogoqingxiang](https://github.com/SorenBoot/magpie-plugin-gogoqingxiang)，版本为 `0.1.6`，是独立维护的第三方插件。
 
 Topics 为 `daily-checkin`、`magpie`、`magpie-plugin`、`openai-responses`、`opencode-plugin`、`gogoqingxiang`、`codex`、`claude-code`、`anthropic`。其中 `magpie-plugin` 用于 Magpie 的非官方 GitHub 插件发现，显示时间受 GitHub 索引和目录缓存刷新影响。
 
@@ -49,7 +49,7 @@ copy(JSON.stringify({
 
 ## 选择分组和思考等级
 
-浏览器或网页令牌登录后，当前账号可见的全部分组都会出现在模型列表中。模型名称采用原来的 `模型原名 · 分组名` 格式；实际模型 ID 使用 `gogoqingxiang/<模型 ID>--g<分组编号>` 区分同名模型，选择后自动使用该分组的 Key，并向网站发送原始模型 ID。分组失效时需刷新列表并重新选择。旧配置中的原始模型 ID 仍匹配第一个提供它的分组。单独使用 API Key 登录时保留原始模型 ID。
+浏览器或网页令牌登录后，模型名称保持原来的 `模型原名 · 分组名 · 分组倍率×` 格式，模型 ID 保持网站原始 ID，和 0.1.3 的列表一致。多个分组返回同名模型时，列表按网站分组顺序保留第一次出现的模型，并使用该分组的 Key，后续同 ID 结果不覆盖旧版名称和模型 ID。单独使用 API Key 登录时同样保留网站的原始模型 ID。
 
 思考等级优先使用网站模型目录，并按分组上限筛选。第 34 组的 `gpt-6.3-astra` 在目录仅列出 `none` 或未列出档位时，补充已实测的 `low`、`medium`、`high`、`xhigh`、`max`。其他分组不套用这项设置。
 

@@ -147,22 +147,20 @@ export const GogoQingxiangPlugin = async (input = {}, options = {}) => {
     const modelRoutes = {}
     for (const route of available) {
       for (const model of await api.models(route.key, route.client, signal)) {
-        const id = route.groupId ? `${model.id}--g${route.groupId}` : model.id
+        if (models[model.id]) continue
         const group = route.group ?? (route.client === "codex" ? "Codex" : "Claude Code")
         const levels = reasoningLevels(model, route)
-        models[id] = {
-          id, name: `${model.name} · ${group}`,
-          api: { id, url: baseUrl, npm: CLIENTS[route.client].npm },
+        models[model.id] = {
+          id: model.id, name: `${model.name} · ${group}${route.rate == null ? "" : ` · ${route.rate}×`}`,
+          api: { id: model.id, url: baseUrl, npm: CLIENTS[route.client].npm },
           rate: route.rate,
-          ...(id !== model.id && !modelRoutes[model.id] ? { former: [model.id] } : {}),
           limit: { context: 128000, output: 32768 },
           ...(levels.length ? {
             reasoning: true,
             variants: Object.fromEntries(levels.map(effort => [effort, { reasoningEffort: effort }])),
           } : {}),
         }
-        modelRoutes[id] = { ...route, model: model.id }
-        modelRoutes[model.id] ??= modelRoutes[id]
+        modelRoutes[model.id] = route
       }
     }
     return { models, modelRoutes }
@@ -202,9 +200,6 @@ export const GogoQingxiangPlugin = async (input = {}, options = {}) => {
         const isModelRequest = request.method === "POST" && /\/(?:responses|messages|messages\/count_tokens)\/?$/.test(url.pathname)
         const body = isModelRequest ? await request.clone().json() : undefined
         const route = auth.metadata?.modelRoutes?.[body?.model]
-        if (!route && /--g\d+$/.test(body?.model)) throw new Error("当前账号没有此分组模型，请刷新轻享AI模型列表")
-        const grouped = route?.model && route.model !== body.model
-        if (grouped) body.model = route.model
         const client = /\/messages(?:\/count_tokens)?\/?$/.test(url.pathname) ? "claude-code" : "codex"
         if (route && route.client !== client) throw new Error("此模型的轻享AI分组不支持当前请求协议，请选择对应客户端的模型")
         const key = route?.key ?? keyOf(auth)
@@ -223,10 +218,6 @@ export const GogoQingxiangPlugin = async (input = {}, options = {}) => {
           }
           identityHeaders.delete("content-length")
           return fetch(request, { headers: identityHeaders, body: JSON.stringify(payload), redirect: "manual" })
-        }
-        if (grouped) {
-          identityHeaders.delete("content-length")
-          return fetch(request, { headers: identityHeaders, body: JSON.stringify(body), redirect: "manual" })
         }
         return fetch(request, { headers: identityHeaders, redirect: "manual" })
       },

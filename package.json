@@ -1,6 +1,6 @@
 {
   "name": "magpie-plugin-gogoqingxiang",
-  "version": "0.1.5",
+  "version": "0.1.6",
   "description": "轻享AI Magpie 插件，支持 Codex / Claude Code 客户端、额度查询与每日签到",
   "type": "module",
   "main": "./index.mjs",
