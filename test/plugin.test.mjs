@@ -7,6 +7,11 @@ async function fixture(t) {
   const calls = []
   const state = {
     token: "web-valid", claimed: false, enabled: true, claims: 0, refreshes: 0, failClaim: false, balance: 40.25,
+    createDenied: false,
+    groups: [
+      { id: 1, name: "GPT", platform: "openai", status: "active" },
+      { id: 2, name: "Claude", platform: "anthropic", status: "active", claude_code_only: true },
+    ],
     keys: [
       { id: 1, key: "sk-openai", group_id: 1, status: "active" },
       { id: 2, key: "sk-anthropic", group_id: 2, status: "active" },
@@ -34,13 +39,17 @@ async function fixture(t) {
       return json({ code: "UNAUTHORIZED", message: "Expired session" }, 401)
     }
     if (url.pathname === "/api/v1/auth/me") return panel({ id: 7, email: "gogo@example.test" })
-    if (url.pathname === "/api/v1/groups/available") return panel([
-      { id: 1, name: "GPT", platform: "openai", status: "active" },
-      { id: 2, name: "Claude", platform: "anthropic", status: "active", claude_code_only: true },
-    ])
-    if (url.pathname === "/api/v1/keys") return panel({
+    if (url.pathname === "/api/v1/groups/available") return panel(state.groups)
+    if (url.pathname === "/api/v1/keys" && request.method === "GET") return panel({
       page: 1, page_size: 100, total: state.keys.length, pages: 1, items: state.keys,
     })
+    if (url.pathname === "/api/v1/keys" && request.method === "POST") {
+      if (state.createDenied) return json({ code: "FORBIDDEN", message: "Key creation is disabled" }, 403)
+      await new Promise(done => setTimeout(done, 15))
+      const created = { id: state.keys.length + 1, key: `sk-group-${body.group_id}`, group_id: body.group_id, status: "active" }
+      state.keys.push(created)
+      return panel(created)
+    }
     if (url.pathname === "/api/v1/check-in/status") return panel({
       enabled: state.enabled, checked_in_today: state.claimed, current_streak: state.claimed ? 2 : 1,
     })
@@ -57,10 +66,12 @@ async function fixture(t) {
     })
     if (url.pathname === "/v1/models") {
       const token = request.headers.authorization?.slice(7)
-      if (token === "sk-openai") return json({ models: [{
+      const createdGroup = Number(/^sk-group-(\d+)$/.exec(token ?? "")?.[1])
+      const group = state.groups.find(group => group.id === createdGroup)
+      if (token === "sk-openai" || group?.platform === "openai") return json({ models: [{
         slug: "gpt-test", display_name: "GPT Test", supported_reasoning_levels: [{ effort: "high" }],
       }] })
-      if (token === "sk-anthropic") return json({ data: [{ id: "claude-test", display_name: "Claude Test" }] })
+      if (token === "sk-anthropic" || group?.platform === "anthropic") return json({ data: [{ id: "claude-test", display_name: "Claude Test" }] })
       return json({ error: { message: "Invalid key" } }, 401)
     }
     if (body?.stream) {
@@ -94,19 +105,61 @@ test("网页登录复用现有分组密钥，按真实分组选择 Responses 与
   const models = await f.plugin.provider.models({ models: {} }, { auth: f.auth })
   assert.equal(f.auth.accountId, "gogo@example.test")
   assert.equal(models["gpt-test--g1"].api.npm, "@ai-sdk/openai")
+  assert.equal(models["gpt-test--g1"].name, "GPT Test · GPT")
   assert.equal(models["claude-test--g2"].api.npm, "@ai-sdk/anthropic")
+  assert.equal(models["claude-test--g2"].name, "Claude Test · Claude")
   assert.deepEqual(models["gpt-test--g1"].variants, { high: { reasoningEffort: "high" } })
   assert.ok(f.calls.some(call => call.query.get("client_version") === "0.158.0"))
   assert.ok(!f.calls.some(call => call.path === "/api/v1/keys" && call.method !== "GET"))
 })
 
-test("网页令牌登录指定密钥后，手动刷新只保留所选分组", async t => {
+test("并发刷新同一账号不会重复创建分组密钥", async t => {
   const f = await fixture(t)
-  const auth = await f.plugin.auth.methods[2].authorize({ accessToken: f.state.token, apiKey: f.state.keys[1].key })
-  assert.equal(auth.type, "success")
+  f.state.keys = []
+  f.calls.length = 0
+  await Promise.all([
+    f.plugin.provider.models({ models: {} }, { auth: f.auth, refresh: true }),
+    f.plugin.provider.models({ models: {} }, { auth: f.auth, refresh: true }),
+  ])
+  assert.deepEqual(f.calls.filter(call => call.path === "/api/v1/keys" && call.method === "POST")
+    .map(call => call.body.group_id), [1, 2])
+})
+
+test("零 Key 账号自动覆盖动态分组，刷新复用密钥且模型使用所属分组", async t => {
+  const f = await fixture(t)
+  f.state.keys = []
+  f.state.groups = [
+    { id: 1, name: "GPT", platform: "openai", status: "active" },
+    { id: 2, name: "Claude", platform: "anthropic", status: "active" },
+    { id: 3, name: "GPT 特惠", platform: "openai", status: "active" },
+    { id: 4, name: "Claude 特惠", platform: "anthropic", status: "active" },
+    { id: 5, name: "GPT 备用", platform: "openai", status: "active" },
+  ]
+  f.calls.length = 0
+  const auth = await f.plugin.auth.methods[2].authorize({ accessToken: f.state.token })
+  assert.equal(auth.type, "success", auth.error)
+  assert.equal(auth.metadata.routes.length, 5)
+  assert.equal(auth.metadata.keyPinned, undefined)
+  assert.deepEqual(f.calls.filter(call => call.path === "/api/v1/keys" && call.method === "POST")
+    .map(call => call.body), [
+    { name: "Magpie · GPT", group_id: 1 },
+    { name: "Magpie · Claude", group_id: 2 },
+    { name: "Magpie · GPT 特惠", group_id: 3 },
+    { name: "Magpie · Claude 特惠", group_id: 4 },
+    { name: "Magpie · GPT 备用", group_id: 5 },
+  ])
   const models = await f.plugin.provider.models({ models: {} }, { auth, refresh: true })
-  assert.deepEqual(Object.keys(models), ["claude-test--g2"])
-  assert.equal(f.auth.metadata.routes.length, 1)
+  assert.deepEqual(Object.keys(models), [
+    "gpt-test--g1", "claude-test--g2", "gpt-test--g3", "claude-test--g4", "gpt-test--g5",
+  ])
+  assert.equal(f.calls.filter(call => call.path === "/api/v1/keys" && call.method === "POST").length, 5)
+  const loader = await f.plugin.auth.loader(async () => auth)
+  for (const [model, group] of [["gpt-test--g3", 3], ["claude-test--g4", 4]]) {
+    await loader.fetch(f.origin + (model.startsWith("claude") ? "/v1/messages" : "/v1/responses"), {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ model, input: "hello" }),
+    })
+    assert.equal(f.calls.at(-1).headers.authorization, `Bearer sk-group-${group}`)
+  }
 })
 
 test("失效的分组不能回退到默认密钥", async t => {
@@ -271,6 +324,13 @@ test("API Key 登录验证所选协议，缺少网页会话不能签到", async 
   assert.equal(signed.type, "success")
   assert.equal((await f.plugin.auth.checkin(async () => signed)).outcome, "ineligible")
   assert.equal((await f.plugin.auth.methods[1].authorize({ apiKey: "bad", client: "codex" })).type, "failed")
+})
+
+test("网页令牌没有可用分组且不能创建时登录失败", async t => {
+  const f = await fixture(t)
   f.state.keys = []
-  assert.equal((await f.plugin.auth.methods[2].authorize({ accessToken: "web-valid" })).type, "failed")
+  f.state.createDenied = true
+  const result = await f.plugin.auth.methods[2].authorize({ accessToken: "web-valid" })
+  assert.equal(result.type, "failed")
+  assert.match(result.error, /分组「GPT」.*Key 数量或每小时创建限制/)
 })

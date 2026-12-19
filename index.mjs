@@ -25,6 +25,7 @@ export const GogoQingxiangPlugin = async (input = {}, options = {}) => {
   const renewals = new Map()
   const sessions = new Map()
   const claims = new Map()
+  const routeSyncs = new Map()
   const save = body => input.client?.auth?.set({ path: { id: PROVIDER }, body })
 
   async function renew(auth, signal) {
@@ -54,20 +55,34 @@ export const GogoQingxiangPlugin = async (input = {}, options = {}) => {
     }
   }
 
-  async function routes(token, explicit, signal) {
+  async function syncRoutes(token, signal) {
     const [groups, keys] = await Promise.all([api.groups(token, signal), api.keys(token, signal)])
-    if (explicit && !keys.some(key => key.key === explicit && key.active)) {
-      throw new Error("填写的 API Key 不属于当前轻享AI账号的可用密钥")
-    }
-    return groups.filter(group => group.platform === "openai" || group.platform === "anthropic")
-      .flatMap(group => {
-        const selected = keys.find(key => key.groupId === group.id && key.active && (!explicit || key.key === explicit))
-        if (!selected) return []
-        return [{
-          key: selected.key, client: group.platform === "openai" ? "codex" : "claude-code",
-          group: group.name, groupId: group.id, rate: group.rate, maxEffort: group.maxEffort,
-        }]
+    const supported = groups.filter(group => group.platform === "openai" || group.platform === "anthropic")
+    const missing = supported.filter(group => !keys.some(key => key.groupId === group.id && key.active))
+    for (const group of missing) {
+      await api.createKey(token, `Magpie · ${group.name}`, group.id, signal).catch(error => {
+        throw new Error(`轻享AI 无法为分组「${group.name}」创建 Key：${error.message}。请检查该分组的 Key 数量或每小时创建限制`)
       })
+    }
+    const latest = missing.length ? await api.keys(token, signal) : keys
+    return supported.flatMap(group => {
+      const selected = latest.find(key => key.groupId === group.id && key.active)
+      if (!selected) return []
+      return [{
+        key: selected.key, client: group.platform === "openai" ? "codex" : "claude-code",
+        group: group.name, groupId: group.id, rate: group.rate, maxEffort: group.maxEffort,
+      }]
+    })
+  }
+
+  async function routes(token, signal) {
+    const pending = routeSyncs.get(token) ?? syncRoutes(token, signal)
+    routeSyncs.set(token, pending)
+    try {
+      return await pending
+    } finally {
+      if (routeSyncs.get(token) === pending) routeSyncs.delete(token)
+    }
   }
 
   async function catalog(available, signal) {
@@ -79,7 +94,7 @@ export const GogoQingxiangPlugin = async (input = {}, options = {}) => {
         const group = route.group ?? (route.client === "codex" ? "Codex" : "Claude Code")
         const levels = reasoningLevels(model, route)
         models[id] = {
-          id, name: `${model.name} · ${group}${route.rate == null ? "" : ` · ${route.rate}×`}`,
+          id, name: `${model.name} · ${group}`,
           api: { id, url: baseUrl, npm: CLIENTS[route.client].npm },
           rate: route.rate,
           ...(id !== model.id && !modelRoutes[model.id] ? { former: [model.id] } : {}),
@@ -96,17 +111,17 @@ export const GogoQingxiangPlugin = async (input = {}, options = {}) => {
     return { models, modelRoutes }
   }
 
-  async function signIn(session, explicit, signal) {
+  async function signIn(session, signal) {
     const profile = await api.profile(session.accessToken, signal)
-    const available = await routes(session.accessToken, explicit, signal)
-    if (!available.length) throw new Error("请先在轻享AI创建 OpenAI 或 Anthropic 分组的 API Key，然后重新登录")
+    const available = await routes(session.accessToken, signal)
+    if (!available.length) throw new Error("轻享AI未返回可接入的 OpenAI 或 Anthropic 分组")
     const listed = await catalog(available, signal)
     if (!Object.keys(listed.models).length) throw new Error("轻享AI未返回可用模型，请检查密钥分组")
     return {
       type: "success", access: available[0].key, panelToken: session.accessToken,
       refresh: session.refreshToken, expires: session.expiresAt, accountId: profile.email,
       metadata: {
-        userId: profile.id, email: profile.email, keyPinned: Boolean(explicit),
+        userId: profile.id, email: profile.email,
         routes: available, modelRoutes: listed.modelRoutes,
       },
     }
@@ -227,7 +242,7 @@ export const GogoQingxiangPlugin = async (input = {}, options = {}) => {
               async callback(_code, { signal: callbackSignal } = {}) {
                 try {
                   const session = await browser.session(300000, callbackSignal ?? signal)
-                  return await signIn(parseSession(JSON.stringify(session)), "", callbackSignal ?? signal)
+                  return await signIn(parseSession(JSON.stringify(session)), callbackSignal ?? signal)
                 } catch (error) { return { type: "failed", error: error.message } }
                 finally { await browser.close() }
               },
@@ -259,10 +274,9 @@ export const GogoQingxiangPlugin = async (input = {}, options = {}) => {
           prompts: [
             { type: "password", key: "accessToken", message: "网页 access_token 或 JSON", placeholder: "localStorage.auth_token" },
             { type: "password", key: "refreshToken", message: "refresh_token（可选）" },
-            { type: "password", key: "apiKey", message: "API Key（可选，留空读取各分组现有 Key）" },
           ],
           async authorize(values, { signal } = {}) {
-            try { return await signIn(parseSession(values.accessToken, values.refreshToken), String(values.apiKey ?? "").trim(), signal) }
+            try { return await signIn(parseSession(values.accessToken, values.refreshToken), signal) }
             catch (error) { return { type: "failed", error: error.message } }
           },
         },
@@ -272,9 +286,8 @@ export const GogoQingxiangPlugin = async (input = {}, options = {}) => {
       id: PROVIDER,
       async models(provider, { auth, signal, refresh } = {}) {
         if (!keyOf(auth)) return provider.models
-        const explicit = auth.metadata.keyPinned ? keyOf(auth) : ""
         const available = refresh && auth.panelToken
-          ? await withSession(auth, token => routes(token, explicit, signal), signal) : auth.metadata.routes
+          ? await withSession(auth, token => routes(token, signal), signal) : auth.metadata.routes
         const listed = await catalog(available, signal)
         const updated = { ...auth, ...sessions.get(auth.refresh), metadata: { ...auth.metadata, routes: available, modelRoutes: listed.modelRoutes } }
         await save(updated)

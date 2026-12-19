@@ -15,7 +15,7 @@ test("真实 Magpie 宿主保存账号、识别双协议模型、签到并在重
   const directory = await mkdtemp(join(root, "host-test-"))
   const authPath = join(directory, "accounts.json")
   const unexpected = []
-  const state = { claimed: false, claims: 0, modelCalls: [] }
+  const state = { claimed: false, claims: 0, modelCalls: [], keyCreations: [] }
   const server = createServer(async (request, response) => {
     const url = new URL(request.url, "http://localhost")
     const token = request.headers.authorization?.slice(7)
@@ -34,22 +34,28 @@ test("真实 Magpie 宿主保存账号、识别双协议模型、签到并在重
       { id: 2, name: "Anthropic", platform: "anthropic", status: "active" },
       { id: 34, name: "特惠", platform: "openai", status: "active", rate_multiplier: 0.07 },
     ])
-    if (url.pathname === "/api/v1/keys") return panel({ page: 1, page_size: 100, total: 3, pages: 1, items: [
-      { id: 1, group_id: 1, key: "sk-codex-host-test", status: "active" },
-      { id: 2, group_id: 2, key: "sk-claude-host-test", status: "active" },
-      { id: 3, group_id: 34, key: "sk-discount-test", status: "active" },
-    ] })
-    if (url.pathname === "/v1/usage" && token === "sk-codex-host-test") return json({
+    if (url.pathname === "/api/v1/keys" && request.method === "GET") return panel({
+      page: 1, page_size: 100, total: state.keyCreations.length, pages: 1, items: state.keyCreations,
+    })
+    if (url.pathname === "/api/v1/keys" && request.method === "POST") {
+      const chunks = []
+      for await (const chunk of request) chunks.push(chunk)
+      const body = JSON.parse(Buffer.concat(chunks).toString())
+      const created = { id: state.keyCreations.length + 1, group_id: body.group_id, key: `sk-group-${body.group_id}-host-test`, status: "active" }
+      state.keyCreations.push({ ...created, name: body.name })
+      return panel(created)
+    }
+    if (url.pathname === "/v1/usage" && token === "sk-group-1-host-test") return json({
       balance: 40.25, unit: "USD", planName: "钱包余额",
       usage: { today: { actual_cost: 0, requests: 0, total_tokens: 0 } },
     })
-    if (url.pathname === "/v1/models" && token === "sk-codex-host-test") return json({ models: [
+    if (url.pathname === "/v1/models" && token === "sk-group-1-host-test") return json({ models: [
       { slug: "gpt-6.3-astra", supported_reasoning_levels: [{ effort: "high" }, { effort: "max" }] },
     ] })
-    if (url.pathname === "/v1/models" && token === "sk-discount-test") return json({ models: [
+    if (url.pathname === "/v1/models" && token === "sk-group-34-host-test") return json({ models: [
       { slug: "gpt-6.3-astra", supported_reasoning_levels: [{ effort: "none" }] },
     ] })
-    if (url.pathname === "/v1/models" && token === "sk-claude-host-test") return json({ data: [
+    if (url.pathname === "/v1/models" && token === "sk-group-2-host-test") return json({ data: [
       { id: "claude-test", display_name: "Claude Test" },
     ] })
     if (url.pathname === "/v1/responses" || url.pathname === "/v1/messages") {
@@ -139,7 +145,7 @@ test("真实 Magpie 宿主保存账号、识别双协议模型、签到并在重
   assert.deepEqual(standard.former, ["gpt-6.3-astra"])
   assert.deepEqual(standard.variants, ["high"])
   assert.equal(discount.apiId, discount.id)
-  assert.equal(discount.name, "gpt-6.3-astra · 特惠 · 0.07×")
+  assert.equal(discount.name, "gpt-6.3-astra · 特惠")
   assert.equal(discount.reasoning, true)
   assert.deepEqual(discount.variants, ["none", "low", "medium", "high", "xhigh", "max"])
   assert.equal(signedIn.models.find(model => model.id === "claude-test--g2").npm, "@ai-sdk/anthropic")
@@ -164,13 +170,13 @@ test("真实 Magpie 宿主保存账号、识别双协议模型、签到并在重
   const [codexCall, discountCall, claudeCall] = state.modelCalls
   assert.equal(codexCall.body.model, "gpt-6.3-astra")
   assert.equal(discountCall.body.model, "gpt-6.3-astra")
-  assert.equal(discountCall.headers.authorization, "Bearer sk-discount-test")
+  assert.equal(discountCall.headers.authorization, "Bearer sk-group-34-host-test")
   assert.equal(discountCall.body.reasoning.effort, "max")
   assert.equal(claudeCall.body.model, "claude-test")
-  assert.equal(codexCall.headers.authorization, "Bearer sk-codex-host-test")
+  assert.equal(codexCall.headers.authorization, "Bearer sk-group-1-host-test")
   assert.equal(codexCall.headers.originator, "codex_cli_rs")
   assert.match(codexCall.headers["user-agent"], /^codex_cli_rs\//)
-  assert.equal(claudeCall.headers.authorization, "Bearer sk-claude-host-test")
+  assert.equal(claudeCall.headers.authorization, "Bearer sk-group-2-host-test")
   assert.equal(claudeCall.headers["x-api-key"], undefined)
   assert.equal(claudeCall.headers["x-app"], "cli")
   assert.match(claudeCall.headers["user-agent"], /^claude-cli\//)
@@ -187,7 +193,9 @@ test("真实 Magpie 宿主保存账号、识别双协议模型、签到并在重
   assert.equal(saved[login.account].type, "oauth")
   assert.equal(saved[login.account].accountId, "account@gogoqingxiang.test")
   assert.equal(saved[login.account].panelToken, "web-host-test")
-  assert.equal(saved[login.account].metadata.modelRoutes["claude-test"].key, "sk-claude-host-test")
+  assert.equal(saved[login.account].metadata.modelRoutes["claude-test"].key, "sk-group-2-host-test")
+  assert.deepEqual(state.keyCreations.map(key => key.name), ["Magpie · OpenAI", "Magpie · Anthropic", "Magpie · 特惠"])
+  assert.equal(state.keyCreations.length, 3)
   await start()
   const restored = (await rpc("providers")).find(provider => provider.id === "gogoqingxiang")
   assert.equal(restored.signedIn, true)

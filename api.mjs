@@ -134,6 +134,13 @@ export function createSiteClient(panelBase, baseUrl, options = {}) {
       }
     },
 
+    async createKey(token, name, groupId, signal) {
+      return request(`${panelBase}/api/v1/keys`, {
+        token, method: "POST", body: { name, group_id: groupId }, signal,
+        headers: { "X-User-UI-Request": "1" },
+      })
+    },
+
     async models(key, client, signal) {
       const url = client === "codex"
         ? `${baseUrl}/models?client_version=${CODEX_CLIENT_VERSION}` : `${baseUrl}/models`
