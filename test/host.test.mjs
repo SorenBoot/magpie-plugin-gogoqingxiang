@@ -17,6 +17,7 @@ test("真实 Magpie 宿主升级旧账号、补齐动态分组并在重启后恢
   const unexpected = []
   const state = {
     claimed: false, claims: 0, modelCalls: [], keyCreations: [], idempotency: new Map(),
+    panelToken: "web-host-test", unavailable: new Set(),
     groups: [
       { id: 1, name: "OpenAI", platform: "openai", status: "active", rate_multiplier: 1, max_reasoning_effort: "high" },
       { id: 2, name: "Anthropic", platform: "anthropic", status: "active" },
@@ -33,9 +34,9 @@ test("真实 Magpie 宿主升级旧账号、补齐动态分组并在重启后恢
       response.end(JSON.stringify(value))
     }
     const panel = data => json({ code: 0, data })
-    if (url.pathname.startsWith("/api/v1/") && token !== "web-host-test") {
+    if (url.pathname.startsWith("/api/v1/") && token !== state.panelToken) {
       response.statusCode = 401
-      return json({ code: "UNAUTHORIZED", message: "Invalid test session" })
+      return json({ code: "UNAUTHORIZED", message: url.pathname.endsWith("/refresh") ? "invalid refresh token" : "Invalid test session" })
     }
     if (url.pathname === "/api/v1/auth/me") return panel({ id: 1, email: "account@gogoqingxiang.test" })
     if (url.pathname === "/api/v1/groups/available") return panel(state.groups)
@@ -58,6 +59,10 @@ test("真实 Magpie 宿主升级旧账号、补齐动态分组并在重启后恢
       balance: 40.25, unit: "USD", planName: "钱包余额",
       usage: { today: { actual_cost: 0, requests: 0, total_tokens: 0 } },
     })
+    if (url.pathname === "/v1/models" && state.unavailable.has(token)) {
+      response.statusCode = 503
+      return json({ error: { message: "No available OpenAI accounts" } })
+    }
     if (url.pathname === "/v1/models" && token === "sk-group-1-host-test") return json({ models: [
       { slug: "gpt-6.3-astra", display_name: "GPT 6.3 Astra", supported_reasoning_levels: [{ effort: "high" }, { effort: "max" }] },
     ] })
@@ -229,5 +234,32 @@ test("真实 Magpie 宿主升级旧账号、补齐动态分组并在重启后恢
   assert.equal((await rpc("usage", { provider: "gogoqingxiang", account: "gogoqingxiang" })).balance, "40.25 USD")
   assert.equal((await rpc("checkin", { provider: "gogoqingxiang", account: "gogoqingxiang" })).outcome, "done")
   assert.equal(state.claims, 1)
+
+  state.panelToken = "web-relogin-test"
+  state.unavailable.add("sk-group-35-host-test")
+  const partial = (await rpc("providers", { refresh: ["gogoqingxiang"] })).find(provider => provider.id === "gogoqingxiang")
+  assert.deepEqual(partial.models.map(model => model.id).sort(), ["claude-test", "gpt-6.3-astra"], partial.listError)
+  assert.equal(partial.fellBack, true)
+  assert.equal((await rpc("checkin", { provider: "gogoqingxiang" })).outcome, "failed")
+
+  state.unavailable = new Set(state.keyCreations.map(key => key.key))
+  const login = await rpc("apiKey", { provider: "gogoqingxiang", method: 2, inputs: {
+    accessToken: state.panelToken, refreshToken: "refresh-relogin-test",
+  } })
+  assert.equal(login.ok, true, login.error)
+  assert.equal(login.account, "gogoqingxiang")
+  await stop()
+  await start()
+  const offline = (await rpc("providers")).find(provider => provider.id === "gogoqingxiang")
+  assert.match(offline.listError, /No available OpenAI accounts/)
+  await assert.rejects(rpc("fetch", {
+    provider: "gogoqingxiang", model: standard.id, npm: standard.npm, url: standard.url + "/responses",
+    method: "POST", body: Buffer.from(JSON.stringify({ model: standard.id })).toString("base64"),
+  }), /没有该模型的可用分组/)
+  assert.equal(state.modelCalls.length, 2)
+  state.claimed = false
+  assert.equal((await rpc("checkin", { provider: "gogoqingxiang" })).outcome, "claimed")
+  assert.equal(state.claims, 2)
+  assert.equal(state.keyCreations.length, 5)
   assert.deepEqual(unexpected, [])
 })

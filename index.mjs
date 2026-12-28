@@ -69,7 +69,7 @@ export const GogoQingxiangPlugin = async (input = {}, options = {}) => {
     try {
       return await run(current.panelToken)
     } catch (error) {
-      if (error.status !== 401) throw error
+      if (error.status !== 401 || !auth.refresh) throw error
       const updated = await renew({ ...auth, ...current }, signal)
       await save(updated)
       return run(updated.panelToken)
@@ -145,8 +145,17 @@ export const GogoQingxiangPlugin = async (input = {}, options = {}) => {
   async function catalog(available, signal) {
     const models = {}
     const modelRoutes = {}
-    for (const route of available) {
-      for (const model of await api.models(route.key, route.client, signal)) {
+    const failures = []
+    const results = await Promise.allSettled(available.map(route => api.models(route.key, route.client, signal)))
+    signal?.throwIfAborted()
+    for (const [index, result] of results.entries()) {
+      const route = available[index]
+      if (result.status === "rejected") {
+        if (!route.groupId) throw result.reason
+        failures.push(`「${route.group}」${result.reason.message}`)
+        continue
+      }
+      for (const model of result.value) {
         if (models[model.id]) continue
         const group = route.group ?? (route.client === "codex" ? "Codex" : "Claude Code")
         const levels = reasoningLevels(model, route)
@@ -163,19 +172,18 @@ export const GogoQingxiangPlugin = async (input = {}, options = {}) => {
         modelRoutes[model.id] = route
       }
     }
-    return { models, modelRoutes }
+    return { models, modelRoutes, failures }
   }
 
   async function signIn(session, signal) {
     const profile = await api.profile(session.accessToken, signal)
     const synced = await routes(session.accessToken, profile.id, "", signal)
-    const listed = await catalog(synced.routes, signal)
-    if (!Object.keys(listed.models).length) throw new Error("轻享AI未返回可用模型，请检查密钥分组")
+    const { modelRoutes } = await catalog(synced.routes, signal)
     return {
       type: "success", access: synced.routes[0].key, panelToken: session.accessToken,
       refresh: session.refreshToken, expires: session.expiresAt, accountId: profile.email,
       metadata: {
-        userId: profile.id, email: profile.email, routes: synced.routes, modelRoutes: listed.modelRoutes,
+        userId: profile.id, email: profile.email, routes: synced.routes, modelRoutes,
       },
     }
   }
@@ -200,6 +208,7 @@ export const GogoQingxiangPlugin = async (input = {}, options = {}) => {
         const isModelRequest = request.method === "POST" && /\/(?:responses|messages|messages\/count_tokens)\/?$/.test(url.pathname)
         const body = isModelRequest ? await request.clone().json() : undefined
         const route = auth.metadata?.modelRoutes?.[body?.model]
+        if (isModelRequest && auth.panelToken && !route) throw new Error("轻享AI 当前没有该模型的可用分组，请刷新模型列表")
         const client = /\/messages(?:\/count_tokens)?\/?$/.test(url.pathname) ? "claude-code" : "codex"
         if (route && route.client !== client) throw new Error("此模型的轻享AI分组不支持当前请求协议，请选择对应客户端的模型")
         const key = route?.key ?? keyOf(auth)
@@ -332,13 +341,19 @@ export const GogoQingxiangPlugin = async (input = {}, options = {}) => {
       id: PROVIDER,
       async models(provider, { auth, signal, refresh } = {}) {
         if (!keyOf(auth)) return provider.models
-        const synced = refresh && auth.panelToken
-          ? await withSession(auth, token => routes(
-            token, auth.metadata.userId, keyOf(auth), signal), signal)
-          : undefined
-        const available = synced?.routes ?? auth.metadata.routes
+        const { routes: available } = refresh && auth.panelToken
+          ? await withSession(auth, token => routes(token, auth.metadata.userId, keyOf(auth), signal), signal)
+            .catch(error => {
+              if (error.status !== 401) throw error
+              return auth.metadata
+            })
+          : auth.metadata
         if (!available.length) throw new Error("轻享AI 当前没有可用的 OpenAI 或 Anthropic 分组 Key")
         const listed = await catalog(available, signal)
+        if (listed.failures.length) {
+          if (!Object.keys(listed.models).length) throw new Error(`轻享AI 暂时无法获取模型：${listed.failures.join("；")}`)
+          listed.models[Symbol.for("magpie.fellBack")] = true
+        }
         const current = { ...auth, ...sessions.get(auth.refresh) }
         const master = keyOf(auth)
         const access = available.some(route => route.key === master) ? master : available[0].key
